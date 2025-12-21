@@ -59,6 +59,22 @@ impl LegacyRandom {
         self.next(24) as f32 * FLOAT_MULTIPLIER
     }
 
+    #[allow(dead_code)] // Used in stronghold module
+    pub fn next_long(&mut self) -> i64 {
+        // Replicates BitRandomSource.java:52-55
+        let high = self.next(32) as i64;
+        let low = self.next(32) as i64;
+        (high << 32) + low
+    }
+
+    #[allow(dead_code)] // Used in stronghold module
+    pub fn next_double(&mut self) -> f64 {
+        // Replicates BitRandomSource.java:57-59
+        let high = self.next(26) as i64;
+        let low = self.next(27) as i64;
+        ((high << 27) + low) as f64 * 1.110223024625156540423631668090820312500e-16_f64
+    }
+
     /// Check if portal has all 12 eyes filled
     /// Replicates StrongholdPieces.java:820-822
     #[allow(dead_code)] // Used in tests

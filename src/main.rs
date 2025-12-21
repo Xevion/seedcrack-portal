@@ -1,10 +1,13 @@
 mod checkpoint;
 mod cpu;
 mod gpu;
+mod lookup;
+mod lookup_runner;
 mod parse;
 mod progress;
 mod rng;
 mod searcher;
+pub mod stronghold;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -21,12 +24,16 @@ use serde::Serialize;
 use checkpoint::{read_checkpoint, validate_checkpoint, write_checkpoint, Checkpoint};
 use cpu::CpuSearcher;
 use gpu::CudaSearcher;
+use lookup_runner::run_lookup;
 use parse::{format_count_human, format_number, parse_count, parse_duration_secs, parse_seed};
 use rng::Xoroshiro128PlusPlus;
 use searcher::SeedSearcher;
 
+/// Full Minecraft seed space: 2^48 seeds
+const FULL_SEARCH_SPACE: u64 = 281_474_976_710_656;
+
 /// Minecraft Portal Seed Cracker
-/// Searches for RNG seeds where all 12 end portal frames have eyes
+/// Searches for portal seeds where all 12 end portal frames have eyes
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -124,6 +131,44 @@ enum Command {
         #[arg(long, default_value = "5")]
         duration: u64,
     },
+    /// Find matching world seeds from valid portal seeds
+    Lookup {
+        /// File containing valid portal seeds (one per line)
+        #[arg(short = 'i', long, default_value = "found_seeds.txt")]
+        input: PathBuf,
+
+        /// Output file for matching world seeds with coordinates
+        #[arg(short, long, default_value = "world_seeds.txt")]
+        output: PathBuf,
+
+        /// Starting world seed to check
+        #[arg(short, long, value_parser = parse_seed, default_value = "0")]
+        start: i64,
+
+        /// Number of world seeds to check (defaults to full search)
+        #[arg(short, long, value_parser = parse_count)]
+        count: Option<u64>,
+
+        /// Ending world seed (exclusive, conflicts with --count)
+        #[arg(short = 'e', long, value_parser = parse_seed, conflicts_with = "count")]
+        end: Option<i64>,
+
+        /// Checkpoint file for resumable lookup
+        #[arg(long, default_value = "lookup_checkpoint.json")]
+        checkpoint: PathBuf,
+
+        /// Resume from last checkpoint
+        #[arg(short, long)]
+        resume: bool,
+
+        /// Number of threads (default: all cores)
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+
+        /// Benchmark mode: measure lookup throughput
+        #[arg(long)]
+        bench: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -134,7 +179,7 @@ enum SearchMode {
     Short,
     /// Long run (100B seeds)
     Long,
-    /// Full search (2^48 = ~281T seeds)
+    /// Full search (2^48 seeds)
     Full,
     /// Distributed node (no auto-checkpoint)
     Distributed,
@@ -146,7 +191,7 @@ impl SearchMode {
             Self::Test => 1_000_000,
             Self::Short => 1_000_000_000,
             Self::Long => 100_000_000_000,
-            Self::Full => 281_474_976_710_656, // 2^48 - full Minecraft seed space
+            Self::Full => FULL_SEARCH_SPACE,
             Self::Distributed => 1_000_000_000_000,
         }
     }
@@ -164,8 +209,8 @@ enum OutputMode {
     Json,
 }
 
-/// Default search count: 2^48 (~281 trillion seeds) - full Minecraft seed space
-const DEFAULT_COUNT: u64 = 281_474_976_710_656;
+/// Default search count: full Minecraft seed space (2^48)
+const DEFAULT_COUNT: u64 = FULL_SEARCH_SPACE;
 
 /// JSON output for machine-readable mode
 #[derive(Serialize)]
@@ -520,7 +565,7 @@ fn handle_checkpoint_resumption(
             );
             eprintln!("  Progress: {:.1}% complete", checkpoint.progress_percent());
             eprintln!("  Checked: {} seeds", format_count_human(checkpoint.seeds_checked));
-            eprintln!("  Found: {} valid seeds", checkpoint.seeds_found);
+            eprintln!("  Found: {} valid portal seeds", checkpoint.seeds_found);
             
             let elapsed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -766,7 +811,7 @@ fn run_search(args: Args) -> Result<(), String> {
             }
             eprintln!("  Progress: {:.1}% complete", checkpoint.progress_percent());
             eprintln!("  Checked: {} seeds", format_count_human(checkpoint.seeds_checked));
-            eprintln!("  Found: {} valid seeds", checkpoint.seeds_found);
+            eprintln!("  Found: {} valid portal seeds", checkpoint.seeds_found);
             eprintln!();
         }
 
@@ -1104,7 +1149,7 @@ fn main() {
                         .collect();
                     
                     if seeds.is_empty() {
-                        eprintln!("Error: No valid seeds found in file '{}'", file.display());
+                        eprintln!("Error: No valid portal seeds found in file '{}'", file.display());
                         std::process::exit(1);
                     }
                     
@@ -1116,6 +1161,33 @@ fn main() {
             }
             Command::Bench { cpu, gpu, duration } => {
                 if let Err(e) = run_benchmark(*cpu, *gpu, *duration) {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Command::Lookup {
+                input,
+                output,
+                start,
+                count,
+                end,
+                checkpoint,
+                resume,
+                threads,
+                bench,
+            } => {
+                if let Err(e) = run_lookup(
+                    input,
+                    output,
+                    *start,
+                    *count,
+                    *end,
+                    checkpoint,
+                    *resume,
+                    *threads,
+                    *bench,
+                ) {
                     eprintln!("Error: {}", e);
                     std::process::exit(1);
                 }

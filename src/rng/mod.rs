@@ -1,7 +1,8 @@
-mod legacy;
+pub mod legacy;
 mod seed_upgrade;
 mod xoroshiro;
 
+pub use legacy::LegacyRandom;
 pub use seed_upgrade::upgrade_seed_to_128bit;
 pub use xoroshiro::Xoroshiro128PlusPlus;
 

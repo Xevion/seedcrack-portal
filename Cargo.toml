@@ -3,9 +3,14 @@ name = "seedcrack-portal"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "seedcrack"
+path = "src/lib.rs"
+
 [dependencies]
 clap = { version = "4.5.53", features = ["derive"] }
 colored = "3.0.0"
+ctrlc = "3.5.1"
 cudarc = { version = "0.18.2", features = ["cuda-11080"] }
 indicatif = "0.18.3"
 rayon = "1.11.0"

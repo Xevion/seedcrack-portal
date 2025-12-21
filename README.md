@@ -17,7 +17,7 @@ That's **1 in 1 trillion** - astronomically rare.
 Brute-force search through Minecraft seeds by simulating the RNG chain without loading chunks:
 
 ```
-World Seed → Structure Seed → ChunkRandom → Portal RNG
+World Seed (64-bit) → Portal Seed (48-bit) → 12 Eye Checks
 ```
 
 Since generation is deterministic, we can check billions of seeds quickly.
@@ -69,6 +69,8 @@ seedcrack-portal/
 
 ## Usage
 
+**Search for valid portal seeds:**
+
 ```bash
 # CPU backend (multi-threaded)
 cargo run --release -- --cpu --start 0 --end 1000000
@@ -81,6 +83,13 @@ cargo run --release -- --resume
 
 # Benchmark performance
 cargo run --release -- bench
+```
+
+**Find matching world seeds:**
+
+```bash
+# Lookup world seeds from found portal seeds
+cargo run --release -- lookup --input found_seeds.txt --output world_seeds.txt
 ```
 
 ## Testing
@@ -102,12 +111,16 @@ Tests validate:
 
 ## Performance
 
-**Search Space:**
+**Portal Seed Search:**
+- Portal seed search space: 2^48 (~281 trillion)
+- Expected valid portal seeds: ~281 (1 in 1 trillion)
+- CPU: ~2.1 billion portal seeds/sec → ~1.6 days
+- GPU: ~14.6 billion portal seeds/sec → ~5.6 hours
 
-- Total seeds: 2^48 (~281 trillion)
-- Expected valid seeds: ~281k
-- CPU: ~2.1 billion seeds/sec → ~1.6 days
-- GPU: ~14.6 billion seeds/sec → ~5.6 hours
+**World Seed Lookup:**
+- World seed search space: 2^64 (~18 quintillion)
+- Expected matching world seeds: ~144k (each world seed has 128 strongholds)
+- Each matching world seed contains ≥1 valid portal
 
 ## References
 
