@@ -112,8 +112,8 @@ impl CudaSearcher {
         let ctx = CudaContext::new(0).map_err(|e| format!("Failed to create CUDA context: {}", e))?;
 
         if !silent {
-            println!("Using GPU: CUDA Device");
-            println!("Compiling CUDA kernel...");
+            eprintln!("Using GPU: CUDA Device");
+            eprintln!("Compiling CUDA kernel...");
         }
 
         // Compile PTX at runtime (let NVRTC choose default arch)

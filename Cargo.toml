@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4.5.53", features = ["derive"] }
+colored = "3.0.0"
 cudarc = { version = "0.18.2", features = ["cuda-11080"] }
 indicatif = "0.18.3"
 rayon = "1.11.0"

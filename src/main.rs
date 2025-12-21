@@ -2,6 +2,7 @@ mod checkpoint;
 mod cpu;
 mod gpu;
 mod parse;
+mod progress;
 mod rng;
 mod searcher;
 
@@ -14,6 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
+use progress::ProgressDisplay;
 use serde::Serialize;
 
 use checkpoint::{read_checkpoint, validate_checkpoint, write_checkpoint, Checkpoint};
@@ -104,6 +106,20 @@ enum Command {
         #[arg(long)]
         detailed: bool,
     },
+    /// Benchmark search throughput
+    Bench {
+        /// Benchmark CPU only
+        #[arg(long, conflicts_with = "gpu")]
+        cpu: bool,
+
+        /// Benchmark GPU only
+        #[arg(long, conflicts_with = "cpu")]
+        gpu: bool,
+
+        /// Benchmark duration in seconds per backend
+        #[arg(long, default_value = "5")]
+        duration: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -166,6 +182,17 @@ enum JsonOutput {
         total_found: u64,
         duration_sec: u64,
     },
+}
+
+/// Benchmark result for a single backend
+#[derive(Serialize)]
+struct BenchResult {
+    backend: String,
+    seeds_per_sec: u64,
+    seeds_checked: u64,
+    duration_secs: f64,
+    warmup_duration_secs: f64,
+    warmup_iterations: usize,
 }
 
 /// Exponential moving average for smooth rate calculation
@@ -259,6 +286,176 @@ fn verify_seed(seed: i64, detailed: bool) {
     } else {
         println!("✗ Valid 12-eye portal: NO");
     }
+}
+
+/// Benchmark a single backend for a fixed duration with warmup phase
+fn benchmark_backend(searcher: &dyn SeedSearcher, duration_secs: u64) -> Result<BenchResult, String> {
+    use std::time::Duration;
+
+    const WARMUP_BATCH_SIZE: u64 = 50_000_000; // 50M seeds per warmup iteration
+    const WARMUP_WINDOW_SIZE: usize = 10; // Track last N measurements for stability
+    const STABILITY_THRESHOLD: f64 = 0.10; // 10% coefficient of variation (relaxed for GPU variance)
+    const MIN_WARMUP_ITERATIONS: usize = 5; // Minimum iterations before checking stability
+    const MAX_WARMUP_ITERATIONS: usize = 150; // Maximum iterations before giving up
+    const MIN_REASONABLE_RATE: f64 = 100_000.0; // 100K seeds/sec minimum
+    const PROGRESS_INTERVAL: usize = 10; // Show progress every N iterations
+
+    eprintln!("  Warmup phase: waiting for throughput to stabilize...");
+    
+    let warmup_start = Instant::now();
+    let mut warmup_rates = Vec::new();
+    let mut seed_offset = 0i64;
+    let mut warmup_iterations = 0;
+    let mut last_progress_report = 0;
+
+    // Warmup phase: run until rate stabilizes
+    loop {
+        let batch_start = Instant::now();
+        let _ = searcher.search_batch(seed_offset, WARMUP_BATCH_SIZE);
+        let batch_duration = batch_start.elapsed().as_secs_f64();
+        
+        let rate = WARMUP_BATCH_SIZE as f64 / batch_duration;
+        warmup_rates.push(rate);
+        warmup_iterations += 1;
+        seed_offset = seed_offset.wrapping_add(WARMUP_BATCH_SIZE as i64);
+
+        // Check for max iterations
+        if warmup_iterations >= MAX_WARMUP_ITERATIONS {
+            let warmup_elapsed = warmup_start.elapsed().as_secs();
+            return Err(format!(
+                "Warmup failed to stabilize after {} iterations ({:.1}s)\n  \
+                 Current rate: {:.2}M seeds/sec\n  \
+                 This workload has high variance - consider hardware issues or resource contention.",
+                warmup_iterations,
+                warmup_elapsed,
+                rate / 1_000_000.0
+            ));
+        }
+
+        // Need minimum iterations before checking stability
+        if warmup_iterations < MIN_WARMUP_ITERATIONS {
+            continue;
+        }
+
+        // Calculate coefficient of variation over sliding window
+        let window_start = warmup_rates.len().saturating_sub(WARMUP_WINDOW_SIZE);
+        let window = &warmup_rates[window_start..];
+        
+        let mean = window.iter().sum::<f64>() / window.len() as f64;
+        
+        // Check if rate is reasonable
+        if mean < MIN_REASONABLE_RATE {
+            return Err(format!(
+                "Warmup failed: throughput too low ({:.2}K seeds/sec, minimum: {:.0}K)\n  \
+                 This may indicate hardware issues or incorrect configuration.",
+                mean / 1_000.0,
+                MIN_REASONABLE_RATE / 1_000.0
+            ));
+        }
+        
+        let variance = window.iter()
+            .map(|&x| (x - mean).powi(2))
+            .sum::<f64>() / window.len() as f64;
+        let std_dev = variance.sqrt();
+        let cv = std_dev / mean; // Coefficient of variation
+
+        // Show progress periodically instead of every iteration
+        if warmup_iterations - last_progress_report >= PROGRESS_INTERVAL {
+            eprintln!("    Iteration {}: {:.2}M seeds/sec (CV: {:.1}%)", 
+                warmup_iterations,
+                rate / 1_000_000.0,
+                cv * 100.0
+            );
+            last_progress_report = warmup_iterations;
+        }
+
+        // Check if stable
+        if cv < STABILITY_THRESHOLD {
+            let warmup_duration = warmup_start.elapsed();
+            eprintln!("  Warmup complete: stabilized at {:.2}M seeds/sec after {:.1}s ({} iterations)",
+                mean / 1_000_000.0,
+                warmup_duration.as_secs_f64(),
+                warmup_iterations
+            );
+            break;
+        }
+    }
+
+    let warmup_duration = warmup_start.elapsed();
+
+    // Main benchmark phase
+    eprintln!("  Running benchmark for {}s...", duration_secs);
+    let target_duration = Duration::from_secs(duration_secs);
+    let batch_size = 100_000_000u64; // 100M seeds per batch
+
+    let bench_start = Instant::now();
+    let mut total_seeds = 0u64;
+
+    while bench_start.elapsed() < target_duration {
+        let _ = searcher.search_batch(seed_offset, batch_size);
+        total_seeds += batch_size;
+        seed_offset = seed_offset.wrapping_add(batch_size as i64);
+    }
+
+    let elapsed = bench_start.elapsed();
+    let seeds_per_sec = (total_seeds as f64 / elapsed.as_secs_f64()) as u64;
+
+    Ok(BenchResult {
+        backend: searcher.name().to_string(),
+        seeds_per_sec,
+        seeds_checked: total_seeds,
+        duration_secs: elapsed.as_secs_f64(),
+        warmup_duration_secs: warmup_duration.as_secs_f64(),
+        warmup_iterations,
+    })
+}
+
+/// Run benchmarks for specified backends
+fn run_benchmark(bench_cpu: bool, bench_gpu: bool, duration: u64) -> Result<Vec<BenchResult>, String> {
+    let mut results = Vec::new();
+
+    // Determine which backends to benchmark
+    let do_cpu = bench_cpu || (!bench_cpu && !bench_gpu);
+    let do_gpu = bench_gpu || (!bench_cpu && !bench_gpu && CudaSearcher::is_available());
+
+    if do_cpu {
+        eprintln!("Benchmarking CPU...");
+        let searcher = CpuSearcher::with_threads(None)?;
+        let result = benchmark_backend(&searcher, duration)?;
+        eprintln!(
+            "  CPU: {:.2}M seeds/sec ({} seeds in {:.1}s, warmup: {:.1}s)",
+            result.seeds_per_sec as f64 / 1_000_000.0,
+            format_count_human(result.seeds_checked),
+            result.duration_secs,
+            result.warmup_duration_secs
+        );
+        results.push(result);
+    }
+
+    if do_gpu {
+        if !CudaSearcher::is_available() {
+            if bench_gpu {
+                return Err("GPU benchmark requested but CUDA is not available".to_string());
+            }
+        } else {
+            eprintln!("Benchmarking GPU...");
+            let searcher = CudaSearcher::new()?;
+            let result = benchmark_backend(&searcher, duration)?;
+            eprintln!(
+                "  GPU: {:.2}M seeds/sec ({} seeds in {:.1}s, warmup: {:.1}s)",
+                result.seeds_per_sec as f64 / 1_000_000.0,
+                format_count_human(result.seeds_checked),
+                result.duration_secs,
+                result.warmup_duration_secs
+            );
+            results.push(result);
+        }
+    }
+
+    // Output JSON to stdout
+    println!("{}", serde_json::to_string_pretty(&results).unwrap());
+
+    Ok(results)
 }
 
 /// Determine if the user explicitly specified search parameters
@@ -588,17 +785,18 @@ fn run_search(args: Args) -> Result<(), String> {
     }
 
     // Setup progress tracking
-    let progress_bar = if args.output_mode == OutputMode::Normal {
+    let (progress_bar, mut progress_display) = if args.output_mode == OutputMode::Normal {
         let pb = ProgressBar::new(remaining_count);
         pb.set_style(
             ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({percent}%) | {per_sec} | ETA: {eta}")
+                .template("{msg}\n{bar:60.cyan/blue}\n{prefix}")
                 .unwrap()
-                .progress_chars("█▓▒░  "),
+                .progress_chars("█▓▒░ "),
         );
-        Some(pb)
+        let display = ProgressDisplay::new(searcher.description(), total_count);
+        (Some(pb), Some(display))
     } else {
-        None
+        (None, None)
     };
 
     let found_count = AtomicU64::new(seeds_already_found);
@@ -693,32 +891,48 @@ fn run_search(args: Args) -> Result<(), String> {
         // Update progress
         let new_processed = processed_count.fetch_add(seeds_in_chunk, Ordering::Relaxed) + seeds_in_chunk;
         
+        // Always update progress bar position (indicatif handles refresh rate internally)
         if let Some(ref pb) = progress_bar {
             pb.inc(seeds_in_chunk);
         }
-
-        // Calculate smoothed rate for verbose/json output
+        
+        // Calculate rate and update display text at ~20 FPS (50ms intervals)
         let now = Instant::now();
         let time_delta = now.duration_since(last_progress_time).as_secs_f64();
-        if time_delta >= 1.0 {
+        if time_delta >= 0.05 {
             let count_delta = new_processed - last_progress_count;
             let current_rate = count_delta as f64 / time_delta;
             let smoothed_rate = rate_ema.update(current_rate);
             
-            if args.output_mode == OutputMode::Verbose {
-                println!("Progress: {} seeds | {:.2}M seeds/sec | {} found",
-                    format_count_human(new_processed + seeds_already_checked),
-                    smoothed_rate / 1_000_000.0,
-                    found_count.load(Ordering::Relaxed)
+            // Update enhanced progress display text
+            if let (Some(pb), Some(pd)) = (&progress_bar, &mut progress_display) {
+                let header = pd.render_header(
+                    new_processed + seeds_already_checked,
+                    smoothed_rate,
+                    found_count.load(Ordering::Relaxed),
                 );
-            } else if args.output_mode == OutputMode::Json {
-                let output = JsonOutput::Progress {
-                    seeds_checked: new_processed + seeds_already_checked,
-                    found: found_count.load(Ordering::Relaxed),
-                    rate: smoothed_rate as u64,
-                    elapsed_sec: start_time.elapsed().as_secs(),
-                };
-                println!("{}", serde_json::to_string(&output).unwrap());
+                let footer = pd.render_checkpoint(args.checkpoint_interval);
+                pb.set_message(header);
+                pb.set_prefix(footer);
+            }
+            
+            // Verbose/JSON output only every second
+            if time_delta >= 1.0 {
+                if args.output_mode == OutputMode::Verbose {
+                    println!("Progress: {} seeds | {:.2}M seeds/sec | {} found",
+                        format_count_human(new_processed + seeds_already_checked),
+                        smoothed_rate / 1_000_000.0,
+                        found_count.load(Ordering::Relaxed)
+                    );
+                } else if args.output_mode == OutputMode::Json {
+                    let output = JsonOutput::Progress {
+                        seeds_checked: new_processed + seeds_already_checked,
+                        found: found_count.load(Ordering::Relaxed),
+                        rate: smoothed_rate as u64,
+                        elapsed_sec: start_time.elapsed().as_secs(),
+                    };
+                    println!("{}", serde_json::to_string(&output).unwrap());
+                }
             }
             
             last_progress_time = now;
@@ -738,6 +952,11 @@ fn run_search(args: Args) -> Result<(), String> {
                 if let Err(e) = write_checkpoint(&args.checkpoint, &checkpoint) {
                     eprintln!("Warning: Failed to write checkpoint: {}", e);
                 }
+            }
+            
+            // Update progress display checkpoint timestamp
+            if let Some(ref mut pd) = progress_display {
+                pd.mark_checkpoint();
             }
             
             *last_cp_time = now;
@@ -802,6 +1021,13 @@ fn main() {
         match command {
             Command::Verify { seed, detailed } => {
                 verify_seed(*seed, *detailed);
+                return;
+            }
+            Command::Bench { cpu, gpu, duration } => {
+                if let Err(e) = run_benchmark(*cpu, *gpu, *duration) {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
                 return;
             }
         }
