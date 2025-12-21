@@ -1,6 +1,6 @@
 //! Enhanced progress display with adaptive coloring and stable formatting
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use colored::Colorize;
 
 /// Format a number with appropriate unit suffix (K/M/B/T) with 2 decimal precision
@@ -90,9 +90,6 @@ impl RateTracker {
         }
     }
 
-    pub fn baseline(&self) -> Option<f64> {
-        self.baseline
-    }
 }
 
 /// Performance category for adaptive coloring
@@ -194,10 +191,6 @@ impl ProgressDisplay {
         )
     }
 
-    /// Get elapsed time
-    pub fn elapsed(&self) -> Duration {
-        self.start_time.elapsed()
-    }
 }
 
 #[cfg(test)]

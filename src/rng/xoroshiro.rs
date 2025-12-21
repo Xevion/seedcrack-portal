@@ -1,5 +1,5 @@
-/// Minecraft 1.21.4 Xoroshiro128++ RNG implementation
-/// Source: net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus.java
+//! Minecraft 1.21.4 Xoroshiro128++ RNG implementation
+//! Source: net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus.java
 
 use super::{FLOAT_MULTIPLIER, GOLDEN_RATIO_64, SILVER_RATIO_64};
 use crate::rng::upgrade_seed_to_128bit;
@@ -75,8 +75,8 @@ impl Xoroshiro128PlusPlus {
     #[inline]
     pub fn check_portal_eyes(&mut self) -> [bool; 12] {
         let mut eyes = [false; 12];
-        for i in 0..12 {
-            eyes[i] = self.next_float() > 0.9;
+        for eye in &mut eyes {
+            *eye = self.next_float() > 0.9;
         }
         eyes
     }
@@ -84,35 +84,35 @@ impl Xoroshiro128PlusPlus {
 
 /// XoroshiroRandomSource - Wrapper with worldgen seed functions
 /// Source: net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
+/// Reference implementation used in tests to validate RNG correctness
+#[allow(dead_code)] // Used in tests for RNG validation
 #[derive(Debug, Clone)]
 pub struct XoroshiroRandomSource {
     rng: Xoroshiro128PlusPlus,
 }
 
 impl XoroshiroRandomSource {
+    #[allow(dead_code)] // Used in tests
     pub fn new(seed: i64) -> Self {
         Self {
             rng: Xoroshiro128PlusPlus::from_seed(seed),
         }
     }
 
-    pub fn from_pair(seed_lo: i64, seed_hi: i64) -> Self {
-        Self {
-            rng: Xoroshiro128PlusPlus::new(seed_lo, seed_hi),
-        }
-    }
-
     /// Reset with new seed
     /// Replicates XoroshiroRandomSource.java:44-47
+    #[allow(dead_code)] // Used in tests
     pub fn set_seed(&mut self, seed: i64) {
         self.rng = Xoroshiro128PlusPlus::from_seed(seed);
     }
 
+    #[allow(dead_code)] // Used in tests
     #[inline]
     pub fn next_long(&mut self) -> i64 {
         self.rng.next_long()
     }
 
+    #[allow(dead_code)] // Used in tests
     #[inline]
     pub fn next_float(&mut self) -> f32 {
         self.rng.next_float()
@@ -121,6 +121,7 @@ impl XoroshiroRandomSource {
     /// Set decoration seed for chunk generation
     /// Replicates WorldgenRandom.java:40-46
     /// Returns the computed decoration seed
+    #[allow(dead_code)] // Used in tests
     pub fn set_decoration_seed(&mut self, world_seed: i64, block_x: i32, block_z: i32) -> i64 {
         self.set_seed(world_seed);
         let m = self.next_long() | 1;
@@ -135,37 +136,12 @@ impl XoroshiroRandomSource {
 
     /// Set feature seed for structure placement
     /// Replicates WorldgenRandom.java:48-51
+    #[allow(dead_code)] // Used in tests
     pub fn set_feature_seed(&mut self, decoration_seed: i64, feature_index: i32, step: i32) {
         let seed = decoration_seed
             .wrapping_add(feature_index as i64)
             .wrapping_add(10000_i64.wrapping_mul(step as i64));
         self.set_seed(seed);
-    }
-
-    /// Set large feature seed (for structure generation)
-    /// Replicates WorldgenRandom.java:53-58
-    pub fn set_large_feature_seed(&mut self, world_seed: i64, chunk_x: i32, chunk_z: i32) -> i64 {
-        self.set_seed(world_seed);
-        let m = self.next_long();
-        let n = self.next_long();
-        let seed = (chunk_x as i64)
-            .wrapping_mul(m)
-            ^ (chunk_z as i64).wrapping_mul(n)
-            ^ world_seed;
-        self.set_seed(seed);
-        seed
-    }
-
-    /// Check if portal has all 12 eyes filled
-    #[inline]
-    pub fn check_portal_all_eyes(&mut self) -> bool {
-        self.rng.check_portal_all_eyes()
-    }
-
-    /// Get portal eye configuration
-    #[inline]
-    pub fn check_portal_eyes(&mut self) -> [bool; 12] {
-        self.rng.check_portal_eyes()
     }
 }
 
@@ -214,6 +190,7 @@ mod tests {
     fn test_xoroshiro_next_float() {
         const EPSILON: f32 = 1e-6;
 
+        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
         let cases: &[(i64, f32, f32, f32)] = &[
             (0, 0.164743662, 0.799745679, 0.251196146),
             (1, 0.943964720, 0.349745870, 0.901235104),
@@ -261,6 +238,7 @@ mod tests {
     fn test_xoroshiro_set_decoration_seed() {
         const EPSILON: f32 = 1e-6;
 
+        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
         let cases: &[(i64, i32, i32, i64, f32, f32)] = &[
             (0, 0, 0, 0, 0.164743662, 0.799745679),
             (0, 16, 16, 7965871593223180064, 0.908616662, 0.546437204),
@@ -295,6 +273,7 @@ mod tests {
     fn test_xoroshiro_set_feature_seed() {
         const EPSILON: f32 = 1e-6;
 
+        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
         let cases: &[(i64, i32, i32, f32, f32)] = &[
             (0, 0, 0, 0.164743662, 0.799745679),
             (0, 0, 1, 0.975834072, 0.275664866),

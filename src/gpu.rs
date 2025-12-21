@@ -175,7 +175,7 @@ impl CudaSearcher {
             .map_err(|e| format!("Failed to load kernel function: {}", e))?;
 
         // Calculate grid dimensions
-        let num_blocks = (count + self.block_size - 1) / self.block_size;
+        let num_blocks = count.div_ceil(self.block_size);
         let config = LaunchConfig {
             grid_dim: (num_blocks, 1, 1),
             block_dim: (self.block_size, 1, 1),
@@ -249,7 +249,7 @@ impl SeedSearcher for CudaSearcher {
 
         // For larger batches, chunk into multiple kernel launches
         let mut all_found = Vec::new();
-        let num_chunks = (count + MAX_BATCH - 1) / MAX_BATCH;
+        let num_chunks = count.div_ceil(MAX_BATCH);
         
         for chunk_idx in 0..num_chunks {
             let chunk_offset = chunk_idx * MAX_BATCH;

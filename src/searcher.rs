@@ -9,6 +9,7 @@ pub struct SearchResult {
     /// Seeds that matched the portal criteria (12/12 eyes)
     pub found_seeds: Vec<i64>,
     /// Number of seeds actually checked in this batch
+    #[allow(dead_code)] // Used in main.rs for progress reporting and benchmarking
     pub seeds_checked: u64,
 }
 
@@ -25,6 +26,7 @@ pub trait SeedSearcher: Send + Sync {
     fn description(&self) -> String;
 
     /// Check if this searcher is available on the current system
+    #[allow(dead_code)] // Used in main.rs via CudaSearcher::is_available() and CpuSearcher::is_available()
     fn is_available() -> bool
     where
         Self: Sized;

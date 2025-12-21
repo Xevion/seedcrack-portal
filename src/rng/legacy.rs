@@ -1,35 +1,35 @@
-/// Minecraft Legacy RNG (Java's LCG)
-/// Source: net/minecraft/world/level/levelgen/LegacyRandomSource.java
-/// 
-/// Used for some older features in Minecraft. Modern worldgen uses Xoroshiro128++.
-/// Kept for compatibility and reference purposes.
+//! Minecraft Legacy RNG (Java's LCG)
+//! Source: net/minecraft/world/level/levelgen/LegacyRandomSource.java
+//! 
+//! Used for some older features in Minecraft. Modern worldgen uses Xoroshiro128++.
+//! Kept for compatibility and reference purposes.
 
 use super::FLOAT_MULTIPLIER;
 
+#[allow(dead_code)] // Used in LegacyRandom implementation methods
 const LCG_MULTIPLIER: u64 = 25214903917;
+#[allow(dead_code)] // Used in LegacyRandom implementation methods
 const LCG_INCREMENT: u64 = 11;
+#[allow(dead_code)] // Used in LegacyRandom implementation methods
 const LCG_MODULUS_MASK: u64 = 0xFFFF_FFFF_FFFF; // 2^48 - 1
 
+/// Reference implementation of Minecraft's LegacyRandomSource (Java LCG)
+/// Used in tests to validate RNG correctness against Minecraft 1.21.4
+#[allow(dead_code)] // Used in tests for RNG validation
 #[derive(Debug, Clone)]
 pub struct LegacyRandom {
     seed: u64,
 }
 
 impl LegacyRandom {
+    #[allow(dead_code)] // Used in tests
     pub fn new(seed: i64) -> Self {
         let mut rng = Self { seed: 0 };
         rng.set_seed(seed);
         rng
     }
 
-    /// Create RNG with a raw internal seed (no XOR scrambling)
-    /// Used for brute-force searching the 48-bit seed space
-    pub fn from_internal_seed(seed: u64) -> Self {
-        Self {
-            seed: seed & LCG_MODULUS_MASK,
-        }
-    }
-
+    #[allow(dead_code)] // Used in tests
     pub fn set_seed(&mut self, seed: i64) {
         // Replicates LegacyRandomSource.java:37
         self.seed = ((seed as u64) ^ LCG_MULTIPLIER) & LCG_MODULUS_MASK;
@@ -46,26 +46,22 @@ impl LegacyRandom {
         (new_seed >> (48 - bits)) as i32
     }
 
+    #[allow(dead_code)] // Used in tests
     pub fn next_int(&mut self) -> i32 {
         // Replicates BitRandomSource.java:12-14
         self.next(32)
     }
 
+    #[allow(dead_code)] // Used in tests
     #[inline]
     pub fn next_float(&mut self) -> f32 {
         // Replicates BitRandomSource.java:48-50
         self.next(24) as f32 * FLOAT_MULTIPLIER
     }
 
-    pub fn next_long(&mut self) -> i64 {
-        // Replicates BitRandomSource.java:35-40
-        let high = self.next(32);
-        let low = self.next(32);
-        ((high as i64) << 32) + (low as i64)
-    }
-
     /// Check if portal has all 12 eyes filled
     /// Replicates StrongholdPieces.java:820-822
+    #[allow(dead_code)] // Used in tests
     #[inline]
     pub fn check_portal_all_eyes(&mut self) -> bool {
         for _ in 0..12 {
@@ -78,11 +74,12 @@ impl LegacyRandom {
 
     /// Get portal eye configuration as boolean array
     /// Replicates StrongholdPieces.java:820-822
+    #[allow(dead_code)] // Used in tests
     #[inline]
     pub fn check_portal_eyes(&mut self) -> [bool; 12] {
         let mut eyes = [false; 12];
-        for i in 0..12 {
-            eyes[i] = self.next_float() > 0.9;
+        for eye in &mut eyes {
+            *eye = self.next_float() > 0.9;
         }
         eyes
     }
@@ -92,8 +89,12 @@ impl LegacyRandom {
 mod tests {
     use super::*;
 
+    // Test vector type: (seed, internal_seed, next_int1, next_int2, next_int3, next_float1, next_float2, next_float3, portal_eyes)
+    type TestVector = (i64, u64, i32, i32, i32, f32, f32, f32, &'static str);
+
     // Test vectors generated from TestVectorGenerator.java
-    const TEST_VECTORS: &[(i64, u64, i32, i32, i32, f32, f32, f32, &str)] = &[
+    #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
+    const TEST_VECTORS: &[TestVector] = &[
         (
             0,
             25214903917,
@@ -339,6 +340,7 @@ mod tests {
 
     #[test]
     fn test_seed_0_sequence() {
+        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
         let expected: [f32; 20] = [
             0.730967760, 0.831440985, 0.240536392, 0.606345177, 0.637417376, 0.309050560,
             0.550436974, 0.117006600, 0.597545266, 0.781534612, 0.333218396, 0.252776146,
@@ -363,6 +365,7 @@ mod tests {
 
     #[test]
     fn test_seed_1_sequence() {
+        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
         let expected: [f32; 8] = [
             0.730878174, 0.100473166, 0.410080791, 0.407439768, 0.207714796, 0.036235332,
             0.332717001, 0.658867180,

@@ -82,6 +82,7 @@ impl Checkpoint {
     }
 
     /// Calculate remaining seeds
+    #[allow(dead_code)] // Used in tests and useful for external API consumers
     pub fn remaining_seeds(&self) -> u64 {
         let total = self.search_end.wrapping_sub(self.search_start) as u64;
         total.saturating_sub(self.seeds_checked)

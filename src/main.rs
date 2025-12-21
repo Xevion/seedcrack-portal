@@ -217,23 +217,20 @@ impl ExponentialMovingAverage {
         });
         self.value.unwrap()
     }
-
-    fn get(&self) -> Option<f64> {
-        self.value
-    }
 }
 
 /// Select the appropriate searcher based on CLI flags and availability
 fn select_searcher(args: &Args) -> Result<Box<dyn SeedSearcher>, String> {
     if args.gpu {
         if !CudaSearcher::is_available() {
-            return Err(format!(
+            return Err(
                 "GPU mode requested but CUDA is not available\n\n\
                 Troubleshooting:\n  \
                 • Install NVIDIA GPU drivers: https://www.nvidia.com/drivers\n  \
                 • Verify CUDA installation: nvidia-smi\n  \
                 • Use CPU mode instead: --cpu"
-            ));
+                    .to_string(),
+            );
         }
         return Ok(Box::new(CudaSearcher::new()?));
     }
@@ -409,8 +406,8 @@ fn run_benchmark(bench_cpu: bool, bench_gpu: bool, duration: u64) -> Result<Vec<
     let mut results = Vec::new();
 
     // Determine which backends to benchmark
-    let do_cpu = bench_cpu || (!bench_cpu && !bench_gpu);
-    let do_gpu = bench_gpu || (!bench_cpu && !bench_gpu && CudaSearcher::is_available());
+    let do_cpu = bench_cpu || !bench_gpu;
+    let do_gpu = bench_gpu || (!bench_cpu && CudaSearcher::is_available());
 
     if do_cpu {
         eprintln!("Benchmarking CPU...");
@@ -679,7 +676,7 @@ fn setup_signal_handler(
     use signal_hook::iterator::Signals;
 
     std::thread::spawn(move || {
-        let mut signals = Signals::new(&[SIGINT]).expect("Failed to register signal handler");
+        let mut signals = Signals::new([SIGINT]).expect("Failed to register signal handler");
         
         for sig in signals.forever() {
             if sig == SIGINT {
@@ -897,7 +894,7 @@ fn run_search(args: Args) -> Result<(), String> {
 
     // Process seeds in chunks
     let chunk_size = 10_000_000u64; // 10M seeds per batch
-    let num_chunks = (remaining_count + chunk_size - 1) / chunk_size;
+    let num_chunks = remaining_count.div_ceil(chunk_size);
 
     for chunk_idx in 0..num_chunks {
         if should_exit.load(Ordering::Relaxed) {
@@ -1023,15 +1020,15 @@ fn run_search(args: Args) -> Result<(), String> {
     }
 
     // Final checkpoint (only if search completed, not interrupted)
-    if !should_exit.load(Ordering::Relaxed) {
-        if let Ok(mut checkpoint) = checkpoint_data.lock() {
-            checkpoint.current_position = search_end;
-            checkpoint.seeds_checked = total_count;
-            checkpoint.seeds_found = found_count.load(Ordering::Relaxed);
-            
-            if let Err(e) = write_checkpoint(&args.checkpoint, &checkpoint) {
-                eprintln!("Warning: Failed to write final checkpoint: {}", e);
-            }
+    if !should_exit.load(Ordering::Relaxed)
+        && let Ok(mut checkpoint) = checkpoint_data.lock()
+    {
+        checkpoint.current_position = search_end;
+        checkpoint.seeds_checked = total_count;
+        checkpoint.seeds_found = found_count.load(Ordering::Relaxed);
+        
+        if let Err(e) = write_checkpoint(&args.checkpoint, &checkpoint) {
+            eprintln!("Warning: Failed to write final checkpoint: {}", e);
         }
     }
 
