@@ -4,10 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bytemuck = { version = "1.24.0", features = ["derive"] }
 clap = { version = "4.5.53", features = ["derive"] }
 cudarc = { version = "0.18.2", features = ["cuda-11080"] }
 indicatif = "0.18.3"
-pollster = "0.4.0"
 rayon = "1.11.0"
-wgpu = "27.0.1"

@@ -1,10 +1,11 @@
+mod checkpoint;
 mod cpu;
 mod gpu;
 mod rng;
 mod searcher;
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -13,6 +14,7 @@ use std::time::Instant;
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 
+use checkpoint::{read_checkpoint, write_checkpoint};
 use cpu::CpuSearcher;
 use gpu::CudaSearcher;
 use searcher::SeedSearcher;
@@ -61,32 +63,6 @@ struct Args {
 
 /// Default search count: 1 trillion seeds
 const DEFAULT_COUNT: u64 = 1_000_000_000_000;
-
-/// Read checkpoint file to get last completed seed
-fn read_checkpoint(path: &Path) -> Option<i64> {
-    if !path.exists() {
-        return None;
-    }
-
-    let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
-    let last_line = reader.lines().filter_map(|l| l.ok()).last()?;
-
-    last_line
-        .strip_prefix("checkpoint ")
-        .and_then(|s| s.parse::<i64>().ok())
-}
-
-/// Write checkpoint
-fn write_checkpoint(path: &Path, seed: i64) -> std::io::Result<()> {
-    // Atomic write: write to temp file then rename
-    let temp_path = path.with_extension("tmp");
-    let mut file = File::create(&temp_path)?;
-    writeln!(file, "checkpoint {}", seed)?;
-    file.flush()?;
-    std::fs::rename(&temp_path, path)?;
-    Ok(())
-}
 
 /// Select the appropriate searcher based on CLI flags and availability
 fn select_searcher(args: &Args) -> Result<Box<dyn SeedSearcher>, String> {
@@ -198,7 +174,6 @@ fn main() {
     // Process seeds in chunks using the selected searcher
     let chunk_size = 10_000_000u64; // 10M seeds per batch
     let num_chunks = (count + chunk_size - 1) / chunk_size;
-    let mut all_found: Vec<i64> = Vec::new();
 
     for chunk_idx in 0..num_chunks {
         let chunk_offset = chunk_idx * chunk_size;
@@ -222,8 +197,6 @@ fn main() {
                 let _ = writeln!(file, "{}", seed);
                 let _ = file.flush();
             }
-
-            all_found.push(seed);
         }
 
         // Update progress
@@ -238,31 +211,29 @@ fn main() {
                 .is_ok()
             {
                 let checkpoint_seed = start_seed.wrapping_add(processed as i64);
-                let _ = write_checkpoint(checkpoint_path, checkpoint_seed);
+                if let Err(e) = write_checkpoint(checkpoint_path, checkpoint_seed) {
+                    eprintln!("Warning: Failed to write checkpoint: {}", e);
+                }
             }
         }
     }
 
     // Final checkpoint
     let final_seed = start_seed.wrapping_add(count as i64);
-    let _ = write_checkpoint(checkpoint_path, final_seed);
+    if let Err(e) = write_checkpoint(checkpoint_path, final_seed) {
+        eprintln!("Warning: Failed to write final checkpoint: {}", e);
+    }
     progress_bar.finish_with_message("Search complete");
 
     let elapsed = start_time.elapsed();
     let seeds_per_sec = count as f64 / elapsed.as_secs_f64();
+    let total_found = found_count.load(Ordering::Relaxed);
 
     println!();
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     println!("Search complete!");
     println!("  Time: {:.2?}", elapsed);
     println!("  Speed: {:.2} million seeds/sec", seeds_per_sec / 1_000_000.0);
-    println!("  Found: {} seeds with 12/12 eyes", all_found.len());
-
-    if !all_found.is_empty() {
-        println!();
-        println!("Valid seeds (also saved to {}):", args.output);
-        for seed in &all_found {
-            println!("  {} (0x{:016X})", seed, *seed as u64);
-        }
-    }
+    println!("  Found: {} seeds with 12/12 eyes", total_found);
+    println!("  Results saved to: {}", args.output);
 }

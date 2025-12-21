@@ -132,11 +132,13 @@ impl CudaSearcher {
 
     /// Internal search implementation
     fn search_batch_internal(&self, start_seed: i64, count: u32) -> Result<Vec<i64>, String> {
+        const MAX_RESULTS: usize = 1024;
+        
         let stream = self.ctx.default_stream();
 
         // Allocate device memory
         let results: CudaSlice<i64> = stream
-            .alloc_zeros(1024)
+            .alloc_zeros(MAX_RESULTS)
             .map_err(|e| format!("Failed to allocate results buffer: {}", e))?;
 
         let result_count: CudaSlice<u32> = stream
@@ -179,11 +181,20 @@ impl CudaSearcher {
             return Ok(Vec::new());
         }
 
+        // Check for buffer overflow
+        if found_count > MAX_RESULTS {
+            return Err(format!(
+                "GPU result buffer overflow: found {} seeds but buffer holds only {}. \
+                Reduce batch size or implement larger result buffer.",
+                found_count, MAX_RESULTS
+            ));
+        }
+
         let host_results: Vec<i64> = stream
             .clone_dtoh(&results)
             .map_err(|e| format!("Failed to copy results: {}", e))?;
 
-        Ok(host_results[..found_count.min(1024)].to_vec())
+        Ok(host_results[..found_count].to_vec())
     }
 
     /// Check if CUDA is available on this system
@@ -194,21 +205,32 @@ impl CudaSearcher {
 
 impl SeedSearcher for CudaSearcher {
     fn search_batch(&self, start_seed: i64, count: u64) -> Result<SearchResult, String> {
-        // CUDA kernel uses u32 for count, so we need to handle larger batches differently
-        // For now, limit to u32::MAX per batch
         const MAX_BATCH: u64 = u32::MAX as u64;
         
-        if count > MAX_BATCH {
-            return Err(format!(
-                "GPU batch size limited to {} seeds, requested {}. Use smaller batches.",
-                MAX_BATCH, count
-            ));
+        // If batch fits in single kernel launch, process directly
+        if count <= MAX_BATCH {
+            let found_seeds = self.search_batch_internal(start_seed, count as u32)?;
+            return Ok(SearchResult {
+                found_seeds,
+                seeds_checked: count,
+            });
         }
 
-        let found_seeds = self.search_batch_internal(start_seed, count as u32)?;
+        // For larger batches, chunk into multiple kernel launches
+        let mut all_found = Vec::new();
+        let num_chunks = (count + MAX_BATCH - 1) / MAX_BATCH;
+        
+        for chunk_idx in 0..num_chunks {
+            let chunk_offset = chunk_idx * MAX_BATCH;
+            let chunk_size = (count - chunk_offset).min(MAX_BATCH) as u32;
+            let chunk_start = start_seed.wrapping_add(chunk_offset as i64);
+            
+            let chunk_results = self.search_batch_internal(chunk_start, chunk_size)?;
+            all_found.extend(chunk_results);
+        }
         
         Ok(SearchResult {
-            found_seeds,
+            found_seeds: all_found,
             seeds_checked: count,
         })
     }

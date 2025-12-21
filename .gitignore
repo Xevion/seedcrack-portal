@@ -34,6 +34,7 @@ remappedSrc/
 # Test outputs
 tests/java/*.class
 tests/java/test_vectors.txt
+/*.txt
 
 # Rust
 target/

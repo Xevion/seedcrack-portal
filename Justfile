@@ -1,20 +1,11 @@
-# Query Minecraft source JAR
+# Query Minecraft source JAR (reference only - for studying MC internals)
 # Usage:
-#   just mcjar list net/minecraft/world/level/levelgen/        # List classes in package
-#   just mcjar cat net/minecraft/world/level/chunk/ChunkGenerator.java    # Read entire class
-#   just mcjar grep "RandomSource" net/minecraft/util/RandomSource.java  # Search in class
-#   just mcjar grep-all "nextFloat" 'net/minecraft/util/*.java'  # Search multiple files
+#   just mcjar list net/minecraft/world/level/levelgen/
+#   just mcjar cat net/minecraft/world/level/chunk/ChunkGenerator.java
+#   just mcjar grep "RandomSource" net/minecraft/util/RandomSource.java
 mcjar *args:
     bun scripts/mcjar.ts {{args}}
 
-# Generate Minecraft sources (run this first!)
+# Generate Minecraft decompiled sources (one-time setup for reference)
 setup:
     ./gradlew genSources
-
-# Build the project
-build:
-    ./gradlew build
-
-# Clean build artifacts
-clean:
-    ./gradlew clean

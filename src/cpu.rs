@@ -35,8 +35,10 @@ impl Default for CpuSearcher {
 
 impl SeedSearcher for CpuSearcher {
     fn search_batch(&self, start_seed: i64, count: u64) -> Result<SearchResult, String> {
-        // Process in parallel chunks using rayon
-        let chunk_size = 100_000u64;
+        // Chunk size tuned for CPU cache efficiency and parallelism balance
+        // Each chunk should be large enough to amortize thread overhead
+        // but small enough to fit working set in L3 cache
+        let chunk_size = 1_000_000u64.max(count / (self.num_threads as u64 * 4));
         let num_chunks = (count + chunk_size - 1) / chunk_size;
 
         let found_seeds: Vec<i64> = (0..num_chunks)
