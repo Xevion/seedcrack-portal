@@ -98,9 +98,13 @@ struct Args {
 enum Command {
     /// Verify a specific seed's portal eye pattern
     Verify {
-        /// Seed to verify
+        /// Seed to verify (optional if --file is provided)
         #[arg(value_parser = parse_seed)]
-        seed: i64,
+        seed: Option<i64>,
+
+        /// File containing seeds to verify (one per line, default: found_seeds.txt)
+        #[arg(short, long, default_value = "found_seeds.txt")]
+        file: PathBuf,
 
         /// Show detailed frame-by-frame output
         #[arg(long)]
@@ -254,37 +258,27 @@ fn select_searcher(args: &Args) -> Result<Box<dyn SeedSearcher>, String> {
 }
 
 /// Verify a specific seed's portal eye pattern
-fn verify_seed(seed: i64, detailed: bool) {
+fn verify_seed(seed: i64, detailed: bool, index: Option<usize>) {
     let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
     let eyes = rng.check_portal_eyes();
     let all_eyes = eyes.iter().all(|&e| e);
+    let eye_count = eyes.iter().filter(|&&e| e).count();
 
-    println!("Seed Verification");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━");
-    println!("Seed: {} (0x{:016X})", seed, seed as u64);
-    println!();
+    let prefix = if let Some(idx) = index {
+        format!("{:3}: ", idx + 1)
+    } else {
+        String::new()
+    };
 
     if detailed {
-        println!("Frame-by-frame analysis:");
+        println!("{}{:13} (0x{:016X})", prefix, seed, seed as u64);
         for (i, &has_eye) in eyes.iter().enumerate() {
-            let symbol = if has_eye { "✓" } else { "✗" };
-            println!("  Frame {:2}: {} {}", i, symbol, if has_eye { "eye present" } else { "no eye" });
+            println!("  Frame {:2}: {}", i, if has_eye { "eye" } else { "empty" });
         }
-        println!();
-    }
-
-    let eye_count = eyes.iter().filter(|&&e| e).count();
-    print!("Portal Eyes: ");
-    for &has_eye in &eyes {
-        print!("{}", if has_eye { "✓" } else { "✗" });
-    }
-    println!(" ({}/12)", eye_count);
-    println!();
-
-    if all_eyes {
-        println!("✓ Valid 12-eye portal: YES");
+        println!("  Eyes: {}/12", eye_count);
     } else {
-        println!("✗ Valid 12-eye portal: NO");
+        let status = if all_eyes { "OK" } else { "FAIL" };
+        println!("{}{:13} (0x{:016X}): {}", prefix, seed, seed as u64, status);
     }
 }
 
@@ -1084,8 +1078,43 @@ fn main() {
     // Handle subcommands
     if let Some(command) = &args.command {
         match command {
-            Command::Verify { seed, detailed } => {
-                verify_seed(*seed, *detailed);
+            Command::Verify { seed, file, detailed } => {
+                if let Some(s) = seed {
+                    // Verify single seed from argument
+                    verify_seed(*s, *detailed, None);
+                } else {
+                    // Read seeds from file
+                    if !file.exists() {
+                        eprintln!("Error: File '{}' does not exist", file.display());
+                        std::process::exit(1);
+                    }
+                    
+                    let contents = fs::read_to_string(file)
+                        .map_err(|e| format!("Failed to read file '{}': {}", file.display(), e))
+                        .unwrap_or_else(|e| {
+                            eprintln!("Error: {}", e);
+                            std::process::exit(1);
+                        });
+                    
+                    let seeds: Vec<i64> = contents
+                        .lines()
+                        .map(|line| line.trim())
+                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                        .map(|line| parse_seed(line).unwrap_or_else(|e| {
+                            eprintln!("Warning: Failed to parse seed '{}': {}", line, e);
+                            std::process::exit(1);
+                        }))
+                        .collect();
+                    
+                    if seeds.is_empty() {
+                        eprintln!("Error: No valid seeds found in file '{}'", file.display());
+                        std::process::exit(1);
+                    }
+                    
+                    for (idx, &s) in seeds.iter().enumerate() {
+                        verify_seed(s, *detailed, Some(idx));
+                    }
+                }
                 return;
             }
             Command::Bench { cpu, gpu, duration } => {
