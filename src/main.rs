@@ -53,8 +53,8 @@ struct Args {
     #[arg(long, default_value = "checkpoint.json", global = true)]
     checkpoint: PathBuf,
 
-    /// Resume from last checkpoint
-    #[arg(short, long, global = true)]
+    /// Resume from last checkpoint (incompatible with --start)
+    #[arg(short, long, global = true, conflicts_with = "start")]
     resume: bool,
 
     /// Checkpoint interval (time-based: 5s, 10m, 1h)
@@ -130,7 +130,7 @@ enum SearchMode {
     Short,
     /// Long run (100B seeds)
     Long,
-    /// Full search (1T seeds)
+    /// Full search (2^48 = ~281T seeds)
     Full,
     /// Distributed node (no auto-checkpoint)
     Distributed,
@@ -142,7 +142,7 @@ impl SearchMode {
             Self::Test => 1_000_000,
             Self::Short => 1_000_000_000,
             Self::Long => 100_000_000_000,
-            Self::Full => 1_000_000_000_000,
+            Self::Full => 281_474_976_710_656, // 2^48 - full Minecraft seed space
             Self::Distributed => 1_000_000_000_000,
         }
     }
@@ -160,8 +160,8 @@ enum OutputMode {
     Json,
 }
 
-/// Default search count: 1 trillion seeds
-const DEFAULT_COUNT: u64 = 1_000_000_000_000;
+/// Default search count: 2^48 (~281 trillion seeds) - full Minecraft seed space
+const DEFAULT_COUNT: u64 = 281_474_976_710_656;
 
 /// JSON output for machine-readable mode
 #[derive(Serialize)]
@@ -719,30 +719,95 @@ fn run_search(args: Args) -> Result<(), String> {
     // Select searcher implementation
     let searcher = select_searcher(&args)?;
 
-    // Determine search range
-    let search_start = args.start;
-    let search_end = if let Some(end) = args.end {
-        end
-    } else {
-        let count = if let Some(c) = args.count {
-            c
+    // If --resume is set, load checkpoint first and use its parameters
+    let (search_start, search_end, existing_checkpoint) = if args.resume {
+        // Check if checkpoint exists
+        if !args.checkpoint.exists() {
+            return Err(format!(
+                "Cannot resume: checkpoint file '{}' does not exist",
+                args.checkpoint.display()
+            ));
+        }
+
+        // Load checkpoint
+        let checkpoint = read_checkpoint(&args.checkpoint)
+            .ok_or_else(|| format!("Failed to read checkpoint file: {}", args.checkpoint.display()))?;
+
+        // Use checkpoint's search_start (--start conflicts with --resume)
+        let cp_start = checkpoint.search_start;
+        
+        // Determine search_end: allow --end, --count, or --mode to override checkpoint's end
+        let cp_end = if let Some(end) = args.end {
+            end
+        } else if let Some(c) = args.count {
+            // User specified --count, calculate new end from checkpoint start
+            cp_start.wrapping_add(c as i64)
         } else if let Some(mode) = args.mode {
-            mode.default_count()
+            // User specified --mode, calculate new end from checkpoint start
+            let count = mode.default_count();
+            cp_start.wrapping_add(count as i64)
         } else {
-            DEFAULT_COUNT
+            // No override specified, use checkpoint's end
+            checkpoint.search_end
         };
-        search_start.wrapping_add(count as i64)
+
+        // Validate checkpoint is not corrupted
+        if cp_start >= checkpoint.search_end {
+            return Err(format!(
+                "Invalid checkpoint: search_start ({}) >= search_end ({})",
+                cp_start, checkpoint.search_end
+            ));
+        }
+
+        // Validate new end is valid
+        if cp_end <= cp_start {
+            return Err(format!(
+                "Invalid search range: end ({}) <= start ({})",
+                cp_end, cp_start
+            ));
+        }
+
+        if args.output_mode != OutputMode::Quiet && args.output_mode != OutputMode::Json {
+            eprintln!("Resuming from checkpoint: {}", args.checkpoint.display());
+            eprintln!("  Original range: {} to {}", cp_start, checkpoint.search_end);
+            if cp_end != checkpoint.search_end {
+                eprintln!("  Extended range: {} to {}", cp_start, cp_end);
+            }
+            eprintln!("  Progress: {:.1}% complete", checkpoint.progress_percent());
+            eprintln!("  Checked: {} seeds", format_count_human(checkpoint.seeds_checked));
+            eprintln!("  Found: {} valid seeds", checkpoint.seeds_found);
+            eprintln!();
+        }
+
+        (cp_start, cp_end, Some(checkpoint))
+    } else {
+        // Determine search range from CLI arguments
+        let start = args.start;
+        let end = if let Some(end) = args.end {
+            end
+        } else {
+            let count = if let Some(c) = args.count {
+                c
+            } else if let Some(mode) = args.mode {
+                mode.default_count()
+            } else {
+                DEFAULT_COUNT
+            };
+            start.wrapping_add(count as i64)
+        };
+
+        // Handle checkpoint resumption (auto-resume logic)
+        let checkpoint = handle_checkpoint_resumption(
+            &args,
+            &args.checkpoint,
+            start,
+            end,
+        )?;
+
+        (start, end, checkpoint)
     };
 
     let total_count = search_end.wrapping_sub(search_start) as u64;
-
-    // Handle checkpoint resumption
-    let existing_checkpoint = handle_checkpoint_resumption(
-        &args,
-        &args.checkpoint,
-        search_start,
-        search_end,
-    )?;
 
     let (actual_start, seeds_already_checked, seeds_already_found) = if let Some(cp) = &existing_checkpoint {
         (cp.current_position, cp.seeds_checked, cp.seeds_found)
