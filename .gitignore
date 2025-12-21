@@ -1,0 +1,52 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.project
+.classpath
+.settings/
+.factorypath
+bin/
+
+# Java
+*.class
+*.log
+*.jar
+*.war
+*.nar
+*.ear
+*.zip
+*.tar.gz
+*.rar
+
+# Minecraft/Loom
+run/
+.fabric/
+remappedSrc/
+
+# Test outputs
+tests/java/*.class
+tests/java/test_vectors.txt
+
+# Rust
+target/
+Cargo.lock
+
+# Reference repositories (cloned for study, not committed)
+refs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+
+# Added by cargo
+
+/target

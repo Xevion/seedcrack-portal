@@ -1,0 +1,44 @@
+plugins {
+    id 'java'
+    id 'dev.architectury.loom' version '1.11-SNAPSHOT'
+}
+
+group = 'seedcrack'
+version = '1.0.0'
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://maven.fabricmc.net/' }
+    maven { url = 'https://maven.architectury.dev/' }
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+    withSourcesJar()
+}
+
+loom {
+    silentMojangMappingsLicense()
+}
+
+dependencies {
+    // Minecraft sources for reverse engineering
+    minecraft "com.mojang:minecraft:1.21.4"
+
+    // Mojang mappings (official names)
+    mappings loom.layered() {
+        officialMojangMappings()
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+// Generate sources on build
+tasks.named('build') {
+    dependsOn 'genSources'
+}
