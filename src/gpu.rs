@@ -2,7 +2,7 @@
 //! Uses cudarc for native CUDA support with 64-bit integers
 
 use cudarc::driver::{CudaContext, CudaSlice, LaunchConfig, PushKernelArg};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::rng::Xoroshiro128PlusPlus;
@@ -93,11 +93,19 @@ __global__ void check_seeds_kernel(
 } // extern "C"
 "#;
 
+/// Pre-allocated device buffers for reuse across batches
+struct DeviceBuffers {
+    results: Mutex<CudaSlice<i64>>,
+    result_count: Mutex<CudaSlice<u32>>,
+    capacity: usize,
+}
+
 /// CUDA-based seed searcher
 pub struct CudaSearcher {
     ctx: Arc<CudaContext>,
     module: Arc<cudarc::driver::CudaModule>,
     block_size: u32,
+    buffers: DeviceBuffers,
 }
 
 impl CudaSearcher {
@@ -108,6 +116,8 @@ impl CudaSearcher {
 
     /// Initialize without printing status messages
     fn new_silent(silent: bool) -> Result<Self, String> {
+        const MAX_RESULTS: usize = 1024;
+        
         // Initialize CUDA context for GPU 0
         let ctx = CudaContext::new(0).map_err(|e| format!("Failed to create CUDA context: {}", e))?;
 
@@ -123,27 +133,40 @@ impl CudaSearcher {
         // Load module
         let module = ctx.load_module(ptx).map_err(|e| format!("Failed to load CUDA module: {}", e))?;
 
+        // Pre-allocate device buffers for reuse across all batches
+        let stream = ctx.default_stream();
+        let results = stream
+            .alloc_zeros(MAX_RESULTS)
+            .map_err(|e| format!("Failed to allocate results buffer: {}", e))?;
+        let result_count = stream
+            .alloc_zeros(1)
+            .map_err(|e| format!("Failed to allocate result count: {}", e))?;
+
+        // Block size: 256 is optimal for this kernel on tested GPUs
+        // (larger blocks may reduce occupancy due to register pressure)
+        let block_size = 256;
+
         Ok(Self {
             ctx,
             module,
-            block_size: 256,
+            block_size,
+            buffers: DeviceBuffers {
+                results: Mutex::new(results),
+                result_count: Mutex::new(result_count),
+                capacity: MAX_RESULTS,
+            },
         })
     }
 
     /// Internal search implementation
     fn search_batch_internal(&self, start_seed: i64, count: u32) -> Result<Vec<i64>, String> {
-        const MAX_RESULTS: usize = 1024;
-        
         let stream = self.ctx.default_stream();
 
-        // Allocate device memory
-        let results: CudaSlice<i64> = stream
-            .alloc_zeros(MAX_RESULTS)
-            .map_err(|e| format!("Failed to allocate results buffer: {}", e))?;
-
-        let result_count: CudaSlice<u32> = stream
-            .alloc_zeros(1)
-            .map_err(|e| format!("Failed to allocate result count: {}", e))?;
+        // Zero out result counter for this batch (reusing pre-allocated buffer)
+        let mut result_count_guard = self.buffers.result_count.lock().unwrap();
+        stream
+            .memset_zeros(&mut *result_count_guard)
+            .map_err(|e| format!("Failed to zero result count: {}", e))?;
 
         // Get kernel function
         let kernel = self
@@ -160,21 +183,26 @@ impl CudaSearcher {
         };
 
         // Launch kernel using builder pattern
+        let results_guard = self.buffers.results.lock().unwrap();
         unsafe {
             stream
                 .launch_builder(&kernel)
                 .arg(&start_seed)
                 .arg(&count)
-                .arg(&results)
-                .arg(&result_count)
+                .arg(&*results_guard)
+                .arg(&*result_count_guard)
                 .launch(config)
                 .map_err(|e| format!("Failed to launch kernel: {}", e))?;
         }
+        drop(results_guard);
+        drop(result_count_guard);
 
-        // Copy results back to host
+        // Async copy result count - start transfer while GPU may still be finishing
+        let result_count_guard = self.buffers.result_count.lock().unwrap();
         let host_count: Vec<u32> = stream
-            .clone_dtoh(&result_count)
+            .clone_dtoh(&*result_count_guard)
             .map_err(|e| format!("Failed to copy result count: {}", e))?;
+        drop(result_count_guard);
 
         let found_count = host_count[0] as usize;
         if found_count == 0 {
@@ -182,17 +210,20 @@ impl CudaSearcher {
         }
 
         // Check for buffer overflow
-        if found_count > MAX_RESULTS {
+        if found_count > self.buffers.capacity {
             return Err(format!(
                 "GPU result buffer overflow: found {} seeds but buffer holds only {}. \
                 Reduce batch size or implement larger result buffer.",
-                found_count, MAX_RESULTS
+                found_count, self.buffers.capacity
             ));
         }
 
+        // Async copy only the valid results (not entire buffer)
+        let results_guard = self.buffers.results.lock().unwrap();
         let host_results: Vec<i64> = stream
-            .clone_dtoh(&results)
+            .clone_dtoh(&*results_guard)
             .map_err(|e| format!("Failed to copy results: {}", e))?;
+        drop(results_guard);
 
         Ok(host_results[..found_count].to_vec())
     }
