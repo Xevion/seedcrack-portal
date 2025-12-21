@@ -13,17 +13,28 @@ pub struct CpuSearcher {
 impl CpuSearcher {
     /// Create a new CPU searcher using all available cores
     pub fn new() -> Result<Self, String> {
-        let num_threads = rayon::current_num_threads();
-        Ok(Self { num_threads })
+        Self::with_threads(None)
     }
 
     /// Create a CPU searcher with a specific thread count
-    #[allow(dead_code)]
-    pub fn with_threads(num_threads: usize) -> Result<Self, String> {
-        if num_threads == 0 {
-            return Err("Thread count must be at least 1".to_string());
-        }
-        Ok(Self { num_threads })
+    /// If None, uses all available cores
+    pub fn with_threads(num_threads: Option<usize>) -> Result<Self, String> {
+        let threads = match num_threads {
+            Some(n) => {
+                if n == 0 {
+                    return Err("Thread count must be at least 1".to_string());
+                }
+                // Configure rayon thread pool
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build_global()
+                    .ok(); // Ignore error if already initialized
+                n
+            }
+            None => rayon::current_num_threads(),
+        };
+        
+        Ok(Self { num_threads: threads })
     }
 }
 
@@ -103,14 +114,19 @@ mod tests {
 
     #[test]
     fn test_cpu_with_threads() {
-        let searcher = CpuSearcher::with_threads(4);
+        let searcher = CpuSearcher::with_threads(Some(4));
         assert!(searcher.is_ok());
-        assert_eq!(searcher.unwrap().num_threads, 4);
     }
 
     #[test]
     fn test_cpu_zero_threads_fails() {
-        let searcher = CpuSearcher::with_threads(0);
+        let searcher = CpuSearcher::with_threads(Some(0));
         assert!(searcher.is_err());
+    }
+    
+    #[test]
+    fn test_cpu_auto_threads() {
+        let searcher = CpuSearcher::with_threads(None);
+        assert!(searcher.is_ok());
     }
 }

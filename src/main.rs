@@ -1,22 +1,26 @@
 mod checkpoint;
 mod cpu;
 mod gpu;
+mod parse;
 mod rng;
 mod searcher;
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use clap::Parser;
+use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
+use serde::Serialize;
 
-use checkpoint::{read_checkpoint, write_checkpoint};
+use checkpoint::{read_checkpoint, validate_checkpoint, write_checkpoint, Checkpoint};
 use cpu::CpuSearcher;
 use gpu::CudaSearcher;
+use parse::{format_count_human, format_number, parse_count, parse_duration_secs, parse_seed};
+use rng::Xoroshiro128PlusPlus;
 use searcher::SeedSearcher;
 
 /// Minecraft Portal Seed Cracker
@@ -24,216 +28,788 @@ use searcher::SeedSearcher;
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// Starting seed (64-bit signed, like Minecraft world seeds)
-    #[arg(short, long, default_value_t = 0)]
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Starting seed (accepts decimal, hex 0x..., binary 0b...)
+    #[arg(short, long, value_parser = parse_seed, default_value = "0", global = true)]
     start: i64,
 
-    /// Number of seeds to search
-    #[arg(short, long)]
+    /// Number of seeds to search (accepts: 1T, 1B, 1M, 1K, 1_000_000)
+    #[arg(short, long, value_parser = parse_count, global = true)]
     count: Option<u64>,
 
+    /// Ending seed (exclusive, conflicts with --count)
+    #[arg(short = 'e', long, value_parser = parse_seed, conflicts_with = "count", global = true)]
+    end: Option<i64>,
+
+    /// Search mode preset
+    #[arg(long, value_enum, global = true)]
+    mode: Option<SearchMode>,
+
     /// Checkpoint file for resumable searches
-    #[arg(long, default_value = "checkpoint.txt")]
-    checkpoint: String,
+    #[arg(long, default_value = "checkpoint.json", global = true)]
+    checkpoint: PathBuf,
 
     /// Resume from last checkpoint
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     resume: bool,
 
-    /// Checkpoint interval in millions of seeds
-    #[arg(long, default_value_t = 10000)]
+    /// Checkpoint interval (time-based: 5s, 10m, 1h)
+    #[arg(long, value_parser = parse_duration_secs, default_value = "5s", global = true)]
     checkpoint_interval: u64,
 
     /// Output file for found seeds
-    #[arg(short, long, default_value = "found_seeds.txt")]
-    output: String,
+    #[arg(short, long, default_value = "found_seeds.txt", global = true)]
+    output: PathBuf,
+
+    /// Output mode
+    #[arg(long, value_enum, default_value = "normal", global = true)]
+    output_mode: OutputMode,
 
     /// Force CPU mode (multi-threaded)
-    #[arg(long, conflicts_with = "gpu")]
+    #[arg(long, conflicts_with = "gpu", global = true)]
     cpu: bool,
 
     /// Force GPU mode (CUDA)
-    #[arg(long, conflicts_with = "cpu")]
+    #[arg(long, conflicts_with = "cpu", global = true)]
     gpu: bool,
+
+    /// Number of CPU threads (default: all cores)
+    #[arg(long, requires = "cpu", global = true)]
+    threads: Option<usize>,
+
+    /// Show configuration and exit (don't search)
+    #[arg(long, global = true)]
+    dry_run: bool,
+
+    /// Disable interactive prompts (for scripting)
+    #[arg(long, global = true)]
+    no_prompt: bool,
 
     /// Validate GPU implementation against CPU
     #[arg(long)]
     validate_gpu: bool,
 }
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Verify a specific seed's portal eye pattern
+    Verify {
+        /// Seed to verify
+        #[arg(value_parser = parse_seed)]
+        seed: i64,
+
+        /// Show detailed frame-by-frame output
+        #[arg(long)]
+        detailed: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SearchMode {
+    /// Quick test (1M seeds, frequent checkpoints)
+    Test,
+    /// Short run (1B seeds)
+    Short,
+    /// Long run (100B seeds)
+    Long,
+    /// Full search (1T seeds)
+    Full,
+    /// Distributed node (no auto-checkpoint)
+    Distributed,
+}
+
+impl SearchMode {
+    fn default_count(&self) -> u64 {
+        match self {
+            Self::Test => 1_000_000,
+            Self::Short => 1_000_000_000,
+            Self::Long => 100_000_000_000,
+            Self::Full => 1_000_000_000_000,
+            Self::Distributed => 1_000_000_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
+enum OutputMode {
+    /// Full progress bar (default)
+    Normal,
+    /// Minimal output (found seeds only)
+    Quiet,
+    /// Detailed stats
+    Verbose,
+    /// Machine-readable JSON
+    Json,
+}
+
 /// Default search count: 1 trillion seeds
 const DEFAULT_COUNT: u64 = 1_000_000_000_000;
 
+/// JSON output for machine-readable mode
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum JsonOutput {
+    #[serde(rename = "progress")]
+    Progress {
+        seeds_checked: u64,
+        found: u64,
+        rate: u64,
+        elapsed_sec: u64,
+    },
+    #[serde(rename = "found")]
+    Found { seed: i64, index: u64 },
+    #[serde(rename = "complete")]
+    Complete {
+        total_checked: u64,
+        total_found: u64,
+        duration_sec: u64,
+    },
+}
+
+/// Exponential moving average for smooth rate calculation
+struct ExponentialMovingAverage {
+    alpha: f64,
+    value: Option<f64>,
+}
+
+impl ExponentialMovingAverage {
+    fn new(alpha: f64) -> Self {
+        Self { alpha, value: None }
+    }
+
+    fn update(&mut self, new_value: f64) -> f64 {
+        self.value = Some(match self.value {
+            Some(prev) => prev * (1.0 - self.alpha) + new_value * self.alpha,
+            None => new_value,
+        });
+        self.value.unwrap()
+    }
+
+    fn get(&self) -> Option<f64> {
+        self.value
+    }
+}
+
 /// Select the appropriate searcher based on CLI flags and availability
 fn select_searcher(args: &Args) -> Result<Box<dyn SeedSearcher>, String> {
-    // Explicit --gpu flag
     if args.gpu {
         if !CudaSearcher::is_available() {
-            return Err("GPU mode requested but CUDA is not available".to_string());
+            return Err(format!(
+                "GPU mode requested but CUDA is not available\n\n\
+                Troubleshooting:\n  \
+                • Install NVIDIA GPU drivers: https://www.nvidia.com/drivers\n  \
+                • Verify CUDA installation: nvidia-smi\n  \
+                • Use CPU mode instead: --cpu"
+            ));
         }
         return Ok(Box::new(CudaSearcher::new()?));
     }
 
-    // Explicit --cpu flag
     if args.cpu {
-        return Ok(Box::new(CpuSearcher::new()?));
+        return Ok(Box::new(CpuSearcher::with_threads(args.threads)?));
     }
 
     // Auto-detect: prefer GPU if available
     if CudaSearcher::is_available() {
-        println!("Auto-detected CUDA GPU, using GPU mode");
-        println!("  (use --cpu to force CPU mode)");
-        println!();
+        if args.output_mode != OutputMode::Quiet && args.output_mode != OutputMode::Json {
+            eprintln!("Auto-detected CUDA GPU, using GPU mode");
+            eprintln!("  (use --cpu to force CPU mode)\n");
+        }
         Ok(Box::new(CudaSearcher::new()?))
     } else {
-        println!("No CUDA GPU detected, using CPU mode");
-        println!();
-        Ok(Box::new(CpuSearcher::new()?))
+        if args.output_mode != OutputMode::Quiet && args.output_mode != OutputMode::Json {
+            eprintln!("No CUDA GPU detected, using CPU mode\n");
+        }
+        Ok(Box::new(CpuSearcher::with_threads(args.threads)?))
     }
 }
 
-fn main() {
-    let args = Args::parse();
+/// Verify a specific seed's portal eye pattern
+fn verify_seed(seed: i64, detailed: bool) {
+    let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+    let eyes = rng.check_portal_eyes();
+    let all_eyes = eyes.iter().all(|&e| e);
 
-    // GPU validation mode
-    if args.validate_gpu {
-        println!("CUDA GPU Validation Mode");
-        println!("━━━━━━━━━━━━━━━━━━━━━━━━━");
-        match gpu::validate_cuda() {
-            Ok(()) => println!("\nGPU validation successful!"),
-            Err(e) => {
-                eprintln!("GPU validation failed: {}", e);
-                std::process::exit(1);
-            }
+    println!("Seed Verification");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("Seed: {} (0x{:016X})", seed, seed as u64);
+    println!();
+
+    if detailed {
+        println!("Frame-by-frame analysis:");
+        for (i, &has_eye) in eyes.iter().enumerate() {
+            let symbol = if has_eye { "✓" } else { "✗" };
+            println!("  Frame {:2}: {} {}", i, symbol, if has_eye { "eye present" } else { "no eye" });
         }
-        return;
+        println!();
     }
 
-    // Select searcher implementation
-    let searcher = match select_searcher(&args) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to initialize searcher: {}", e);
-            std::process::exit(1);
-        }
-    };
+    let eye_count = eyes.iter().filter(|&&e| e).count();
+    print!("Portal Eyes: ");
+    for &has_eye in &eyes {
+        print!("{}", if has_eye { "✓" } else { "✗" });
+    }
+    println!(" ({}/12)", eye_count);
+    println!();
 
-    let checkpoint_path = Path::new(&args.checkpoint);
-    let output_path = Path::new(&args.output);
+    if all_eyes {
+        println!("✓ Valid 12-eye portal: YES");
+    } else {
+        println!("✗ Valid 12-eye portal: NO");
+    }
+}
 
-    // Determine start seed (from args or checkpoint)
-    let start_seed: i64 = if args.resume {
-        match read_checkpoint(checkpoint_path) {
-            Some(last) => {
-                println!("Resuming from checkpoint: seed {}", last);
-                last
+/// Determine if the user explicitly specified search parameters
+fn has_explicit_search_params(args: &Args) -> bool {
+    args.start != 0 || args.count.is_some() || args.end.is_some() || args.mode.is_some()
+}
+
+/// Check for and handle existing checkpoint with smart auto-resume
+fn handle_checkpoint_resumption(
+    args: &Args,
+    checkpoint_path: &Path,
+    search_start: i64,
+    search_end: i64,
+) -> Result<Option<Checkpoint>, String> {
+    if !checkpoint_path.exists() {
+        return Ok(None);
+    }
+
+    let checkpoint = read_checkpoint(checkpoint_path)
+        .ok_or_else(|| "Failed to read checkpoint file".to_string())?;
+
+    let user_specified_params = has_explicit_search_params(args);
+    
+    // Validate checkpoint against current search parameters
+    if let Err(e) = validate_checkpoint(&checkpoint, search_start, search_end) {
+        // Checkpoint doesn't match current parameters
+        if args.output_mode != OutputMode::Quiet && args.output_mode != OutputMode::Json {
+            eprintln!("Warning: {}", e);
+            eprintln!();
+            
+            if !args.no_prompt {
+                eprintln!("Continue with new search (will overwrite checkpoint)? [y/N]: ");
+                let mut input = String::new();
+                io::stdin().read_line(&mut input).ok();
+                
+                if !input.trim().to_lowercase().starts_with('y') {
+                    return Err("Aborted by user".to_string());
+                }
             }
-            None => {
-                println!("No checkpoint found, starting from {}", args.start);
-                args.start
+        }
+        return Ok(None);
+    }
+
+    // Checkpoint is valid and matches range
+    
+    // Check if checkpoint indicates completion
+    let is_complete = checkpoint.current_position >= checkpoint.search_end;
+    
+    // If user explicitly requested --resume, just do it
+    if args.resume {
+        if is_complete && args.output_mode != OutputMode::Quiet && args.output_mode != OutputMode::Json {
+            eprintln!("Note: Checkpoint indicates search was already completed.");
+            eprintln!("Resuming will re-search the entire range.");
+            eprintln!();
+        }
+        return Ok(Some(checkpoint));
+    }
+    
+    // Smart auto-resume: if user didn't specify parameters, auto-resume is the default
+    if !user_specified_params {
+        if args.output_mode != OutputMode::Quiet && args.output_mode != OutputMode::Json {
+            if is_complete {
+                eprintln!("Detected previous search (COMPLETED):");
+            } else {
+                eprintln!("Detected previous search:");
+            }
+            eprintln!("  Range: {} to {} ({} seeds)", 
+                checkpoint.search_start, 
+                checkpoint.search_end,
+                format_count_human(checkpoint.search_end.wrapping_sub(checkpoint.search_start) as u64)
+            );
+            eprintln!("  Progress: {:.1}% complete", checkpoint.progress_percent());
+            eprintln!("  Checked: {} seeds", format_count_human(checkpoint.seeds_checked));
+            eprintln!("  Found: {} valid seeds", checkpoint.seeds_found);
+            
+            let elapsed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .saturating_sub(checkpoint.timestamp);
+            
+            if elapsed < 3600 {
+                eprintln!("  Last checkpoint: {} minutes ago", elapsed / 60);
+            } else if elapsed < 86400 {
+                eprintln!("  Last checkpoint: {:.1} hours ago", elapsed as f64 / 3600.0);
+            } else {
+                eprintln!("  Last checkpoint: {:.1} days ago", elapsed as f64 / 86400.0);
+            }
+            eprintln!();
+            
+            if is_complete {
+                eprintln!("This search range has already been completed.");
+                eprintln!("Use --start <seed> to search a different range.");
+                eprintln!();
+                return Ok(None);
+            }
+            
+            if args.no_prompt {
+                eprintln!("Auto-resuming from checkpoint...");
+                eprintln!("  (use --start 0 to restart from beginning)");
+                eprintln!();
+                return Ok(Some(checkpoint));
+            } else {
+                eprint!("Resume from checkpoint? [Y/n]: ");
+                io::stderr().flush().ok();
+                let mut input = String::new();
+                io::stdin().read_line(&mut input).ok();
+                
+                if input.trim().is_empty() || input.trim().to_lowercase().starts_with('y') {
+                    eprintln!();
+                    return Ok(Some(checkpoint));
+                } else {
+                    eprintln!("Starting new search from beginning...");
+                    eprintln!();
+                    return Ok(None);
+                }
             }
         }
     } else {
-        args.start
-    };
-
-    let count = args.count.unwrap_or(DEFAULT_COUNT);
-    let checkpoint_interval = args.checkpoint_interval * 1_000_000;
-
-    println!("Minecraft Portal Seed Cracker (Xoroshiro128++)");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    println!("Searching for seeds producing 12/12 portal eyes");
-    println!("Backend: {}", searcher.description());
-    println!("Start: {}", start_seed);
-    println!("Count: {} seeds", count);
-    println!("Checkpoint: every {} million seeds", args.checkpoint_interval);
-    println!("Output: {}", args.output);
-    println!();
-
-    let progress_bar = ProgressBar::new(count);
-    progress_bar.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({percent}%) | {per_sec} | ETA: {eta}")
-            .unwrap()
-            .progress_chars("█▓▒░  "),
-    );
-
-    let found_count = AtomicU64::new(0);
-    let last_checkpoint = AtomicU64::new(0);
-    let start_time = Instant::now();
-
-    // Open output file for appending found seeds
-    let output_file = Mutex::new(
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(output_path)
-            .expect("Failed to open output file"),
-    );
-
-    // Process seeds in chunks using the selected searcher
-    let chunk_size = 10_000_000u64; // 10M seeds per batch
-    let num_chunks = (count + chunk_size - 1) / chunk_size;
-
-    for chunk_idx in 0..num_chunks {
-        let chunk_offset = chunk_idx * chunk_size;
-        let seeds_in_chunk = (count - chunk_offset).min(chunk_size);
-        let chunk_start = start_seed.wrapping_add(chunk_offset as i64);
-
-        // Search this batch
-        let result = searcher
-            .search_batch(chunk_start, seeds_in_chunk)
-            .expect("Search batch failed");
-
-        // Process found seeds
-        for &seed in &result.found_seeds {
-            let count = found_count.fetch_add(1, Ordering::Relaxed) + 1;
-            progress_bar.suspend(|| {
-                println!("Found #{}: seed {} (0x{:016X})", count, seed, seed as u64);
-            });
-
-            // Write to output file immediately
-            if let Ok(mut file) = output_file.lock() {
-                let _ = writeln!(file, "{}", seed);
-                let _ = file.flush();
-            }
-        }
-
-        // Update progress
-        progress_bar.inc(seeds_in_chunk);
-
-        // Checkpoint periodically
-        let processed = chunk_offset + seeds_in_chunk;
-        let prev = last_checkpoint.load(Ordering::Relaxed);
-        if processed >= prev + checkpoint_interval {
-            if last_checkpoint
-                .compare_exchange(prev, processed, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            {
-                let checkpoint_seed = start_seed.wrapping_add(processed as i64);
-                if let Err(e) = write_checkpoint(checkpoint_path, checkpoint_seed) {
-                    eprintln!("Warning: Failed to write checkpoint: {}", e);
+        // User specified parameters explicitly - they probably want a new search
+        // But still offer to resume if checkpoint matches
+        if args.output_mode != OutputMode::Quiet && args.output_mode != OutputMode::Json {
+            eprintln!("Found checkpoint at seed {} ({:.1}% complete).",
+                checkpoint.current_position,
+                checkpoint.progress_percent()
+            );
+            
+            if !args.no_prompt {
+                eprint!("Resume from checkpoint? [y/N]: ");
+                io::stderr().flush().ok();
+                let mut input = String::new();
+                io::stdin().read_line(&mut input).ok();
+                
+                if input.trim().to_lowercase().starts_with('y') {
+                    eprintln!();
+                    return Ok(Some(checkpoint));
                 }
             }
         }
     }
 
-    // Final checkpoint
-    let final_seed = start_seed.wrapping_add(count as i64);
-    if let Err(e) = write_checkpoint(checkpoint_path, final_seed) {
-        eprintln!("Warning: Failed to write final checkpoint: {}", e);
+    Ok(None)
+}
+
+/// Validate seed range and check for conflicts
+/// This is only called when NOT resuming from checkpoint
+fn validate_seed_range(
+    args: &Args,
+    output_path: &Path,
+    is_resuming: bool,
+) -> Result<(), String> {
+    // If resuming from checkpoint, output file is expected to exist
+    if is_resuming {
+        return Ok(());
     }
-    progress_bar.finish_with_message("Search complete");
+
+    // Check if output file already exists when starting a new search
+    if output_path.exists() && args.output_mode != OutputMode::Quiet && args.output_mode != OutputMode::Json {
+        let metadata = fs::metadata(output_path)
+            .map_err(|e| format!("Failed to check output file: {}", e))?;
+        
+        if metadata.len() > 0 && !args.no_prompt {
+            eprintln!("Warning: Output file '{}' already exists and is not empty.", output_path.display());
+            eprintln!("  This may indicate a previous search in this range.");
+            eprint!("Continue anyway? [y/N]: ");
+            io::stderr().flush().ok();
+            
+            let mut input = String::new();
+            io::stdin().read_line(&mut input).ok();
+            
+            if !input.trim().to_lowercase().starts_with('y') {
+                return Err("Aborted by user".to_string());
+            }
+            eprintln!();
+        }
+    }
+
+    Ok(())
+}
+
+/// Print configuration preview for dry-run mode
+fn print_configuration(
+    args: &Args,
+    searcher: &dyn SeedSearcher,
+    start_seed: i64,
+    end_seed: i64,
+    count: u64,
+) {
+    let estimated_rate = match searcher.name() {
+        "GPU" => 37_000_000.0, // Estimate for GPU
+        _ => 5_000_000.0,       // Estimate for CPU
+    };
+    
+    let estimated_time_secs = count as f64 / estimated_rate;
+    let hours = estimated_time_secs / 3600.0;
+    
+    let time_str = if hours < 1.0 {
+        format!("{:.0} minutes", hours * 60.0)
+    } else if hours < 24.0 {
+        format!("{:.1} hours", hours)
+    } else {
+        format!("{:.1} days", hours / 24.0)
+    };
+
+    println!("Configuration Preview");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━");
+    if let Some(mode) = args.mode {
+        println!("Mode: {:?}", mode);
+    }
+    println!("Backend: {}", searcher.description());
+    println!("Search range: {} to {}", format_number(start_seed as u64), format_number(end_seed as u64));
+    println!("Total seeds: {} ({})", format_number(count), format_count_human(count));
+    println!("Estimated time: {} ({:.0}M seeds/sec)", time_str, estimated_rate / 1_000_000.0);
+    println!("Checkpoint: every {}s → {}", args.checkpoint_interval, args.checkpoint.display());
+    println!("Output: {}", args.output.display());
+    println!();
+    println!("Ready to start? Run without --dry-run");
+}
+
+/// Setup signal handler for graceful shutdown
+fn setup_signal_handler(
+    checkpoint_path: PathBuf,
+    checkpoint_data: Arc<Mutex<Checkpoint>>,
+    should_exit: Arc<AtomicBool>,
+) -> Result<(), String> {
+    use signal_hook::consts::SIGINT;
+    use signal_hook::iterator::Signals;
+
+    std::thread::spawn(move || {
+        let mut signals = Signals::new(&[SIGINT]).expect("Failed to register signal handler");
+        
+        for sig in signals.forever() {
+            if sig == SIGINT {
+                eprintln!("\n\nReceived interrupt signal, writing checkpoint...");
+                
+                if let Ok(checkpoint) = checkpoint_data.lock() {
+                    if let Err(e) = write_checkpoint(&checkpoint_path, &checkpoint) {
+                        eprintln!("Failed to write checkpoint: {}", e);
+                    } else {
+                        eprintln!("Checkpoint saved to {}", checkpoint_path.display());
+                    }
+                }
+                
+                should_exit.store(true, Ordering::SeqCst);
+                std::process::exit(0);
+            }
+        }
+    });
+
+    Ok(())
+}
+
+fn run_search(args: Args) -> Result<(), String> {
+    // GPU validation mode
+    if args.validate_gpu {
+        println!("CUDA GPU Validation Mode");
+        println!("━━━━━━━━━━━━━━━━━━━━━━━━━");
+        return gpu::validate_cuda();
+    }
+
+    // Select searcher implementation
+    let searcher = select_searcher(&args)?;
+
+    // Determine search range
+    let search_start = args.start;
+    let search_end = if let Some(end) = args.end {
+        end
+    } else {
+        let count = if let Some(c) = args.count {
+            c
+        } else if let Some(mode) = args.mode {
+            mode.default_count()
+        } else {
+            DEFAULT_COUNT
+        };
+        search_start.wrapping_add(count as i64)
+    };
+
+    let total_count = search_end.wrapping_sub(search_start) as u64;
+
+    // Handle checkpoint resumption
+    let existing_checkpoint = handle_checkpoint_resumption(
+        &args,
+        &args.checkpoint,
+        search_start,
+        search_end,
+    )?;
+
+    let (actual_start, seeds_already_checked, seeds_already_found) = if let Some(cp) = &existing_checkpoint {
+        (cp.current_position, cp.seeds_checked, cp.seeds_found)
+    } else {
+        (search_start, 0, 0)
+    };
+
+    let remaining_count = search_end.wrapping_sub(actual_start) as u64;
+    let is_resuming = existing_checkpoint.is_some();
+
+    // Validate seed range
+    validate_seed_range(&args, &args.output, is_resuming)?;
+
+    // Dry run mode
+    if args.dry_run {
+        print_configuration(&args, searcher.as_ref(), search_start, search_end, total_count);
+        return Ok(());
+    }
+
+    // Print search header (unless in quiet/json mode)
+    if args.output_mode != OutputMode::Quiet && args.output_mode != OutputMode::Json {
+        println!("Minecraft Portal Seed Cracker (Xoroshiro128++)");
+        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        println!("Searching for seeds producing 12/12 portal eyes");
+        println!("Backend: {}", searcher.description());
+        println!("Range: {} to {}", search_start, search_end);
+        println!("Total: {} seeds ({})", format_number(total_count), format_count_human(total_count));
+        
+        if seeds_already_checked > 0 {
+            println!("Resuming: {:.1}% complete ({} already checked)",
+                (seeds_already_checked as f64 / total_count as f64) * 100.0,
+                format_count_human(seeds_already_checked)
+            );
+            println!("Remaining: {} seeds", format_count_human(remaining_count));
+        }
+        
+        println!("Checkpoint: every {}s → {}", args.checkpoint_interval, args.checkpoint.display());
+        println!("Output: {}", args.output.display());
+        println!();
+    }
+
+    // Setup progress tracking
+    let progress_bar = if args.output_mode == OutputMode::Normal {
+        let pb = ProgressBar::new(remaining_count);
+        pb.set_style(
+            ProgressStyle::default_bar()
+                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({percent}%) | {per_sec} | ETA: {eta}")
+                .unwrap()
+                .progress_chars("█▓▒░  "),
+        );
+        Some(pb)
+    } else {
+        None
+    };
+
+    let found_count = AtomicU64::new(seeds_already_found);
+    let processed_count = AtomicU64::new(0);
+    let start_time = Instant::now();
+    let last_checkpoint_time = Arc::new(Mutex::new(Instant::now()));
+    let should_exit = Arc::new(AtomicBool::new(false));
+
+    // Create checkpoint structure
+    let checkpoint_data = Arc::new(Mutex::new(Checkpoint::new(
+        search_start,
+        search_end,
+        actual_start,
+        seeds_already_checked,
+        seeds_already_found,
+        searcher.name(),
+    )));
+
+    // Setup signal handler for Ctrl+C
+    setup_signal_handler(
+        args.checkpoint.clone(),
+        checkpoint_data.clone(),
+        should_exit.clone(),
+    )?;
+
+    // Open output file for appending found seeds
+    let output_file = Arc::new(Mutex::new(
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&args.output)
+            .map_err(|e| format!("Failed to open output file: {}", e))?,
+    ));
+
+    // Rate smoothing
+    let mut rate_ema = ExponentialMovingAverage::new(0.1);
+    let mut last_progress_time = Instant::now();
+    let mut last_progress_count = 0u64;
+
+    // Process seeds in chunks
+    let chunk_size = 10_000_000u64; // 10M seeds per batch
+    let num_chunks = (remaining_count + chunk_size - 1) / chunk_size;
+
+    for chunk_idx in 0..num_chunks {
+        if should_exit.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let chunk_offset = chunk_idx * chunk_size;
+        let seeds_in_chunk = (remaining_count - chunk_offset).min(chunk_size);
+        let chunk_start = actual_start.wrapping_add(chunk_offset as i64);
+
+        // Search this batch
+        let result = searcher
+            .search_batch(chunk_start, seeds_in_chunk)
+            .map_err(|e| format!("Search batch failed: {}", e))?;
+
+        // Process found seeds
+        for &seed in &result.found_seeds {
+            let count = found_count.fetch_add(1, Ordering::Relaxed) + 1;
+            
+            match args.output_mode {
+                OutputMode::Json => {
+                    let output = JsonOutput::Found {
+                        seed,
+                        index: count,
+                    };
+                    println!("{}", serde_json::to_string(&output).unwrap());
+                }
+                OutputMode::Quiet => {
+                    println!("{}", seed);
+                }
+                OutputMode::Normal => {
+                    if let Some(ref pb) = progress_bar {
+                        pb.suspend(|| {
+                            println!("Found #{}: seed {} (0x{:016X})", count, seed, seed as u64);
+                        });
+                    }
+                }
+                OutputMode::Verbose => {
+                    println!("Found #{}: seed {} (0x{:016X})", count, seed, seed as u64);
+                }
+            }
+
+            // Write to output file immediately
+            if let Ok(mut file) = output_file.lock() {
+                writeln!(file, "{}", seed).ok();
+                file.flush().ok();
+            }
+        }
+
+        // Update progress
+        let new_processed = processed_count.fetch_add(seeds_in_chunk, Ordering::Relaxed) + seeds_in_chunk;
+        
+        if let Some(ref pb) = progress_bar {
+            pb.inc(seeds_in_chunk);
+        }
+
+        // Calculate smoothed rate for verbose/json output
+        let now = Instant::now();
+        let time_delta = now.duration_since(last_progress_time).as_secs_f64();
+        if time_delta >= 1.0 {
+            let count_delta = new_processed - last_progress_count;
+            let current_rate = count_delta as f64 / time_delta;
+            let smoothed_rate = rate_ema.update(current_rate);
+            
+            if args.output_mode == OutputMode::Verbose {
+                println!("Progress: {} seeds | {:.2}M seeds/sec | {} found",
+                    format_count_human(new_processed + seeds_already_checked),
+                    smoothed_rate / 1_000_000.0,
+                    found_count.load(Ordering::Relaxed)
+                );
+            } else if args.output_mode == OutputMode::Json {
+                let output = JsonOutput::Progress {
+                    seeds_checked: new_processed + seeds_already_checked,
+                    found: found_count.load(Ordering::Relaxed),
+                    rate: smoothed_rate as u64,
+                    elapsed_sec: start_time.elapsed().as_secs(),
+                };
+                println!("{}", serde_json::to_string(&output).unwrap());
+            }
+            
+            last_progress_time = now;
+            last_progress_count = new_processed;
+        }
+
+        // Time-based checkpoint
+        let mut last_cp_time = last_checkpoint_time.lock().unwrap();
+        if now.duration_since(*last_cp_time).as_secs() >= args.checkpoint_interval {
+            let current_position = chunk_start.wrapping_add(seeds_in_chunk as i64);
+            
+            if let Ok(mut checkpoint) = checkpoint_data.lock() {
+                checkpoint.current_position = current_position;
+                checkpoint.seeds_checked = new_processed + seeds_already_checked;
+                checkpoint.seeds_found = found_count.load(Ordering::Relaxed);
+                
+                if let Err(e) = write_checkpoint(&args.checkpoint, &checkpoint) {
+                    eprintln!("Warning: Failed to write checkpoint: {}", e);
+                }
+            }
+            
+            *last_cp_time = now;
+        }
+    }
+
+    // Final checkpoint (only if search completed, not interrupted)
+    if !should_exit.load(Ordering::Relaxed) {
+        if let Ok(mut checkpoint) = checkpoint_data.lock() {
+            checkpoint.current_position = search_end;
+            checkpoint.seeds_checked = total_count;
+            checkpoint.seeds_found = found_count.load(Ordering::Relaxed);
+            
+            if let Err(e) = write_checkpoint(&args.checkpoint, &checkpoint) {
+                eprintln!("Warning: Failed to write final checkpoint: {}", e);
+            }
+        }
+    }
+
+    if let Some(pb) = progress_bar {
+        pb.finish_with_message("Search complete");
+    }
 
     let elapsed = start_time.elapsed();
-    let seeds_per_sec = count as f64 / elapsed.as_secs_f64();
+    let actual_checked = processed_count.load(Ordering::Relaxed);
+    let seeds_per_sec = actual_checked as f64 / elapsed.as_secs_f64();
     let total_found = found_count.load(Ordering::Relaxed);
 
-    println!();
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    println!("Search complete!");
-    println!("  Time: {:.2?}", elapsed);
-    println!("  Speed: {:.2} million seeds/sec", seeds_per_sec / 1_000_000.0);
-    println!("  Found: {} seeds with 12/12 eyes", total_found);
-    println!("  Results saved to: {}", args.output);
+    // Final output
+    match args.output_mode {
+        OutputMode::Json => {
+            let output = JsonOutput::Complete {
+                total_checked: actual_checked + seeds_already_checked,
+                total_found,
+                duration_sec: elapsed.as_secs(),
+            };
+            println!("{}", serde_json::to_string(&output).unwrap());
+        }
+        OutputMode::Quiet => {
+            // Nothing extra to print
+        }
+        _ => {
+            println!();
+            println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+            println!("Search complete!");
+            println!("  Time: {:.2?}", elapsed);
+            println!("  Speed: {:.2}M seeds/sec", seeds_per_sec / 1_000_000.0);
+            println!("  Checked: {} seeds", format_count_human(actual_checked + seeds_already_checked));
+            println!("  Found: {} seeds with 12/12 eyes", total_found);
+            println!("  Results saved to: {}", args.output.display());
+        }
+    }
+
+    Ok(())
+}
+
+fn main() {
+    let args = Args::parse();
+
+    // Handle subcommands
+    if let Some(command) = &args.command {
+        match command {
+            Command::Verify { seed, detailed } => {
+                verify_seed(*seed, *detailed);
+                return;
+            }
+        }
+    }
+
+    // Run main search
+    if let Err(e) = run_search(args) {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
 }

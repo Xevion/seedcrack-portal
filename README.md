@@ -24,56 +24,26 @@ Since generation is deterministic, we can check billions of seeds quickly.
 
 ## Setup
 
-### 1. Generate Minecraft Sources
-
 ```bash
+# Generate Minecraft 1.21.4 decompiled sources (one-time)
 just setup
-# or: ./gradlew genSources
-```
 
-This downloads and decompiles Minecraft 1.21.4 sources into `.gradle/loom-cache/`.
-
-### 2. Inspect Minecraft Code
-
-Use the `mcjar` commands (via `bun scripts/mcjar.ts`) to explore Minecraft's decompiled source:
-
-```bash
-# List all stronghold generation files
-just mcjar list "net/minecraft/world/level/levelgen/structure/structures/Stronghold*"
-
-# Read the End Portal generation code
+# Inspect Minecraft code
 just mcjar cat net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces.java
-
-# Search for RandomSource usage
-just mcjar grep "nextFloat" net/minecraft/util/RandomSource.java
-
-# Search across multiple files
-just mcjar grep-all "PortalRoom" "net/minecraft/world/level/levelgen/structure/structures/*.java"
-
-# Adjust context lines for grep (default 3)
-just mcjar grep --context 10 "randomSource.nextFloat" net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces.java
+just mcjar grep "nextFloat" <file>
+just mcjar list "net/minecraft/world/level/levelgen/**"
 ```
 
-### 3. Key Files to Study
+**Key Minecraft code** (read-only reference):
+- `StrongholdPieces.java` - Portal generation logic
+- `LegacyRandomSource.java` - Java LCG implementation
+- `XoroshiroRandomSource.java` - Modern RNG
 
-**RNG Implementation:**
-- `net/minecraft/util/RandomSource.java` - Random number interface
-- `net/minecraft/world/level/levelgen/LegacyRandomSource.java` - Legacy RNG impl
-- `net/minecraft/world/level/levelgen/XoroshiroRandomSource.java` - Modern RNG
-
-**Structure Generation:**
-- `net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces.java` - Portal generation (line ~200)
-- `net/minecraft/world/level/chunk/ChunkGenerator.java` - Structure placement
-- `net/minecraft/core/RegistryAccess.java` - World seed derivation
-
-**Portal Room Logic:**
+Portal eye generation:
 ```java
-// From StrongholdPieces.PortalRoom.postProcess()
-boolean[] bls = new boolean[12];
-
-for (int l = 0; l < bls.length; l++) {
-    bls[l] = randomSource.nextFloat() > 0.9F;  // 10% chance per eye
-    bl &= bls[l];
+// StrongholdPieces.PortalRoom.postProcess()
+for (int l = 0; l < 12; l++) {
+    hasEye[l] = randomSource.nextFloat() > 0.9F;  // 10% chance
 }
 ```
 
@@ -81,90 +51,66 @@ for (int l = 0; l < bls.length; l++) {
 
 ```
 seedcrack-portal/
-├── src/                    # Rust implementation
-│   ├── main.rs            # Entry point
-│   └── rng.rs             # Minecraft RNG simulation
-├── tests/
-│   └── java/              # Java reference implementations for test vectors
-│       └── TestVectorGenerator.java
-├── build.gradle            # Gradle setup to fetch MC sources (reference only)
-├── scripts/mcjar.ts        # Tool to inspect MC decompiled sources
-├── refs/                   # Cloned reference repos (gitignored)
-│   ├── cubiomes/          # C library for MC structure finding
-│   └── SeedCrackerX/      # Seed reverse-engineering mod
-├── Justfile               # Task commands
-└── README.md              # This file
+├── src/
+│   ├── rng/               # Modular RNG (legacy, xoroshiro, seed_upgrade)
+│   ├── cpu.rs             # Multi-threaded CPU backend
+│   ├── gpu.rs             # CUDA GPU backend
+│   ├── checkpoint.rs      # Save/resume support
+│   ├── searcher.rs        # Backend trait
+│   └── main.rs            # CLI orchestration
+├── tests/java/            # Java test vector generator
+├── scripts/mcjar.ts       # MC source inspection tool
+└── build.gradle           # MC source decompilation (reference only)
+```
+
+## Usage
+
+```bash
+# CPU backend (multi-threaded)
+cargo run --release -- cpu --start 0 --end 1000000
+
+# GPU backend (CUDA)
+cargo run --release -- gpu --start 0 --end 1000000
+
+# Resume from checkpoint
+cargo run --release -- cpu --checkpoint checkpoint.json
 ```
 
 ## Testing
 
-### RNG Verification
-
-The project includes a comprehensive test suite to ensure the Rust RNG exactly matches Minecraft's behavior:
-
 ```bash
-# Run all tests
+# Verify RNG matches Minecraft behavior
 cargo test
 
-# Generate fresh test vectors from Java reference
+# Regenerate test vectors (if needed)
 cd tests/java
-javac TestVectorGenerator.java
-java TestVectorGenerator > test_vectors.txt
+javac TestVectorGenerator.java && java TestVectorGenerator
 ```
 
-**Test Coverage:**
-- Basic RNG state evolution matches Java's LCG implementation
-- Bounded integer generation (`nextInt(bound)`)
-- Float generation (`nextFloat()`) - critical for 10% portal eye checks
-- Portal eye patterns across 100 known seeds
+Tests validate:
+- Java LCG state evolution
+- `nextInt(bound)` and `nextFloat()` correctness
+- Portal eye generation patterns
 
-### Adding New Test Cases
+## Implementation Status
 
-1. Add test seeds to `TestVectorGenerator.java`
-2. Regenerate vectors: `java TestVectorGenerator > test_vectors.txt`
-3. Run `cargo test` to verify Rust implementation matches
+- ✓ RNG simulation (legacy + xoroshiro)
+- ✓ CPU backend (rayon parallelization)
+- ✓ GPU backend (CUDA)
+- ✓ Checkpoint/resume system
+- ✓ Test suite with Java reference vectors
+- Future: Structure position calculation, distributed search
 
-## Implementation Plan
-
-### Phase 1: RNG Simulation ✓ COMPLETE
-1. ✓ Extract `RandomSource` implementation from MC sources
-2. ✓ Replicate seed initialization for structure generation
-3. ✓ Replicate portal room decoration RNG
-4. ✓ Create comprehensive test suite with Java reference vectors
-
-### Phase 2: Structure Position Calculation
-1. Study `StrongholdStructure` placement logic
-2. Calculate stronghold positions from world seed
-3. Derive portal room position and orientation
-
-### Phase 3: Brute Force Search
-1. Implement multi-threaded seed testing
-2. Early rejection optimization (fail fast on first non-eye)
-3. Progress tracking and result output
-
-### Phase 4: Optimization
-1. SIMD vectorization for parallel RNG
-2. GPU acceleration (CUDA/OpenCL)
-3. Distributed search coordination
-
-## Expected Performance
+## Performance
 
 **Search Space:**
 - Total seeds: 2^48 (~281 trillion)
-- Expected valid seeds: ~281,000
-- At 1M seeds/sec: ~3.3 days (single-threaded)
-- At 10M seeds/sec: ~8 hours (multi-threaded Rust)
-- At 100M seeds/sec: ~48 minutes (future: SIMD/GPU)
+- Expected valid seeds: ~281k
+- CPU: 1M-10M seeds/sec → ~8 hours
+- GPU: 100M+ seeds/sec target → ~48 minutes
 
 ## References
 
-- [Cubiomes](https://github.com/Cubitect/cubiomes) - C library for structure finding
-- [SeedCrackerX](https://github.com/19MisterX98/SeedCrackerX) - Reverse-engineer seeds from structures
-- Minecraft Wiki: [End Portal Frame](https://minecraft.fandom.com/wiki/End_Portal_Frame)
-
-## Tools
-
-- **Rust**: High-performance seed cracker implementation
-- **Gradle + Loom**: Fetch and decompile Minecraft sources (reference only)
-- **Just**: Command runner for common tasks
-- **Bun**: TypeScript runtime for `mcjar.ts` utility
+- [Cubiomes](https://github.com/Cubitect/cubiomes) - C library for MC structure finding
+- [SeedCrackerX](https://github.com/19MisterX98/SeedCrackerX) - Reverse-engineer seeds
+- [Minecraft Wiki: End Portal Frame](https://minecraft.fandom.com/wiki/End_Portal_Frame)
