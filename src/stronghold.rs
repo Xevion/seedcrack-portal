@@ -38,6 +38,7 @@ const STRONGHOLD_COUNT: i32 = 128;   // Total strongholds
 /// - Ring 1: 6 strongholds at ~4,480-5,760 blocks
 /// - Ring 2: 10 strongholds at ~7,552-8,832 blocks
 /// - Continues up to 128 strongholds total
+#[inline]
 pub fn generate_stronghold_positions(world_seed: i64) -> Vec<ChunkPos> {
     let mut positions = Vec::with_capacity(STRONGHOLD_COUNT as usize);
     
@@ -110,6 +111,7 @@ pub fn calculate_large_feature_seed(world_seed: i64, chunk_x: i32, chunk_z: i32)
 /// which performs the 12 portal eye checks.
 /// 
 /// Derivation: world_seed + chunk_pos -> portal_seed (via large_feature_seed)
+#[inline]
 pub fn derive_portal_seed(world_seed: i64, chunk_x: i32, chunk_z: i32) -> i64 {
     calculate_large_feature_seed(world_seed, chunk_x, chunk_z)
 }

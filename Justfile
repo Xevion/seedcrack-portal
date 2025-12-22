@@ -2,6 +2,10 @@
 build:
     cargo build -q --release
 
+# Run release binary with arguments
+run *args:
+    cargo run -q --release -- {{args}}
+
 # Run benchmark and save results
 # Usage: just bench [name] [backend]
 #   just bench           -> bench/latest.json (CPU + GPU if available)

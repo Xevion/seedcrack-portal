@@ -1,4 +1,4 @@
-//! Lookup runner - finds matching world seeds from valid portal seeds
+//! Reverse lookup runner - finds matching world seeds from valid portal seeds
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -10,8 +10,10 @@ use std::time::Instant;
 
 use indicatif::{ProgressBar, ProgressStyle};
 
+use crate::backends::BackendSelector;
 use crate::checkpoint::Checkpoint;
-use crate::lookup::find_world_seeds;
+use crate::cli::OutputMode;
+use crate::reverse_searcher::ReverseSearcher;
 use crate::parse::{format_count_human, format_number};
 use crate::progress::ProgressDisplay;
 
@@ -50,9 +52,19 @@ pub fn load_portal_seeds(path: &Path) -> Result<HashSet<i64>, String> {
 
 
 
-/// Run the lookup phase with progress tracking
+/// Select the appropriate reverse searcher based on flags and availability
+fn select_reverse_searcher(
+    force_cpu: bool,
+    force_gpu: bool,
+    threads: Option<usize>,
+) -> Result<Box<dyn ReverseSearcher>, String> {
+    let selector = BackendSelector::new(force_cpu, force_gpu, threads, OutputMode::Normal);
+    selector.select_reverse_searcher()
+}
+
+/// Run the reverse lookup phase with progress tracking
 #[allow(clippy::too_many_arguments)]
-pub fn run_lookup(
+pub fn run_reverse_lookup(
     input_path: &Path,
     output_path: &Path,
     start: i64,
@@ -62,16 +74,11 @@ pub fn run_lookup(
     resume: bool,
     threads: Option<usize>,
     bench: bool,
+    force_cpu: bool,
+    force_gpu: bool,
 ) -> Result<(), String> {
-    // Configure thread pool
-    if let Some(n) = threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .build_global()
-            .map_err(|e| format!("Failed to set thread count: {}", e))?;
-    }
-
-    let num_threads = rayon::current_num_threads();
+    // Select backend
+    let searcher = select_reverse_searcher(force_cpu, force_gpu, threads)?;
 
     // Load portal seeds
     eprintln!("Loading portal seeds from '{}'...", input_path.display());
@@ -119,20 +126,21 @@ pub fn run_lookup(
     if bench {
         eprintln!("\nBenchmark Mode - Testing lookup throughput");
         eprintln!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        eprintln!("Threads: {}", num_threads);
+        eprintln!("Backend: {}", searcher.description());
         eprintln!("Portal seeds: {}", format_number(portal_seeds.len() as u64));
         
         let bench_count = 10_000_000u64; // 10M world seeds
         let bench_start = Instant::now();
         
-        let matches = find_world_seeds(&portal_seeds, actual_start, actual_start + bench_count as i64);
+        let portal_seeds_vec: Vec<i64> = portal_seeds.iter().copied().collect();
+        let result = searcher.reverse_lookup(&portal_seeds_vec, actual_start, bench_count)?;
         
         let elapsed = bench_start.elapsed();
         let seeds_per_sec = (bench_count as f64 / elapsed.as_secs_f64()) as u64;
         
         eprintln!("\nBenchmark Results:");
         eprintln!("  Checked: {} world seeds", format_count_human(bench_count));
-        eprintln!("  Found: {} matches", matches.len());
+        eprintln!("  Found: {} matches", result.matches.len());
         eprintln!("  Time: {:.2}s", elapsed.as_secs_f64());
         eprintln!("  Throughput: {}/sec ({:.2}M/sec)", 
             format_count_human(seeds_per_sec),
@@ -156,7 +164,7 @@ pub fn run_lookup(
     eprintln!("\nWorld Seed Lookup");
     eprintln!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     eprintln!("Finding matching world seeds with 12/12 portal eyes");
-    eprintln!("Threads: {}", num_threads);
+    eprintln!("Backend: {}", searcher.description());
     eprintln!("Range: {} to {}", start, search_end);
     eprintln!("Total: {} world seeds ({})", format_number(total_seeds), format_count_human(total_seeds));
     eprintln!("Portal DB: {} valid portal seeds", format_number(portal_seeds.len() as u64));
@@ -171,7 +179,7 @@ pub fn run_lookup(
             .unwrap()
             .progress_chars("█▓▒░ "),
     );
-    let mut progress_display = ProgressDisplay::new(format!("Lookup/{}", num_threads), total_seeds);
+    let mut progress_display = ProgressDisplay::new(searcher.description(), total_seeds);
 
     // Atomic counters
     let checked = Arc::new(AtomicU64::new((actual_start - start) as u64));
@@ -207,13 +215,17 @@ pub fn run_lookup(
     let mut current = actual_start;
 
     let search_start_time = Instant::now();
+    
+    // Convert portal seeds to Vec for searcher API
+    let portal_seeds_vec: Vec<i64> = portal_seeds.iter().copied().collect();
 
     while current < search_end && running.load(Ordering::SeqCst) {
         let chunk_end = (current + CHUNK_SIZE as i64).min(search_end);
         let chunk_count = (chunk_end - current) as u64;
 
         // Search this chunk
-        let matches = find_world_seeds(&portal_seeds, current, chunk_end);
+        let result = searcher.reverse_lookup(&portal_seeds_vec, current, chunk_count)?;
+        let matches = result.matches;
 
         // Write matches
         if !matches.is_empty() {

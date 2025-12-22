@@ -1,7 +1,127 @@
 //! Enhanced progress display with adaptive coloring and stable formatting
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use colored::Colorize;
+use indicatif::{ProgressBar, ProgressStyle};
+
+
+
+/// Exponential moving average for smooth rate calculation
+pub struct ExponentialMovingAverage {
+    alpha: f64,
+    value: Option<f64>,
+}
+
+impl ExponentialMovingAverage {
+    pub fn new(alpha: f64) -> Self {
+        Self { alpha, value: None }
+    }
+
+    pub fn update(&mut self, new_value: f64) -> f64 {
+        self.value = Some(match self.value {
+            Some(prev) => prev * (1.0 - self.alpha) + new_value * self.alpha,
+            None => new_value,
+        });
+        self.value.unwrap()
+    }
+
+    pub fn get(&self) -> Option<f64> {
+        self.value
+    }
+}
+
+/// Unified progress tracker for search operations
+pub struct ProgressTracker {
+    pub bar: ProgressBar,
+    pub display: ProgressDisplay,
+    pub rate_ema: ExponentialMovingAverage,
+    pub last_update: Instant,
+    pub last_checkpoint: Instant,
+    pub checkpoint_interval: Duration,
+    pub total_found: Arc<AtomicU64>,
+    pub shutdown_flag: Arc<AtomicBool>,
+}
+
+impl ProgressTracker {
+    pub fn new(
+        backend_name: String,
+        total: u64,
+        checkpoint_interval_secs: u64,
+        shutdown_flag: Arc<AtomicBool>,
+    ) -> Self {
+        let bar = ProgressBar::new(total);
+        bar.set_style(
+            ProgressStyle::default_bar()
+                .template("{msg}\n{bar:40.cyan/blue} {pos}/{len} {percent}%")
+                .expect("Invalid progress bar template")
+                .progress_chars("=>-"),
+        );
+
+        Self {
+            bar,
+            display: ProgressDisplay::new(backend_name, total),
+            rate_ema: ExponentialMovingAverage::new(0.1),
+            last_update: Instant::now(),
+            last_checkpoint: Instant::now(),
+            checkpoint_interval: Duration::from_secs(checkpoint_interval_secs),
+            total_found: Arc::new(AtomicU64::new(0)),
+            shutdown_flag,
+        }
+    }
+
+    /// Update progress with new counts
+    pub fn update(&mut self, processed: u64, found: u64) {
+        self.total_found.store(found, Ordering::Relaxed);
+        self.bar.set_position(processed);
+
+        let elapsed = self.last_update.elapsed();
+        if elapsed.as_millis() < 100 {
+            return;
+        }
+
+        let rate = processed as f64 / self.last_update.elapsed().as_secs_f64();
+        let smoothed_rate = self.rate_ema.update(rate);
+
+        let remaining = self.bar.length().unwrap_or(0).saturating_sub(processed);
+        let eta_secs = if smoothed_rate > 0.0 {
+            (remaining as f64 / smoothed_rate) as u64
+        } else {
+            0
+        };
+
+        // Update display metrics - actual formatting handled by ProgressDisplay
+        let _ = (processed, found, smoothed_rate, eta_secs);
+        // For now, just use a simple message
+        self.bar.set_message(format!("Processing... {} found", found));
+    }
+
+    /// Check if it's time for a checkpoint
+    pub fn should_checkpoint(&self) -> bool {
+        self.last_checkpoint.elapsed() >= self.checkpoint_interval
+    }
+
+    /// Mark checkpoint as completed
+    pub fn mark_checkpoint(&mut self) {
+        self.last_checkpoint = Instant::now();
+    }
+
+    /// Check if shutdown was requested
+    pub fn should_shutdown(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Relaxed)
+    }
+
+    /// Finish the progress bar
+    pub fn finish(&self) {
+        self.bar.finish();
+    }
+
+    /// Get total items found
+    pub fn total_found(&self) -> u64 {
+        self.total_found.load(Ordering::Relaxed)
+    }
+}
 
 /// Format a number with appropriate unit suffix (K/M/B/T) with 2 decimal precision
 pub fn format_scaled(n: u64) -> String {

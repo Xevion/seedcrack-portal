@@ -60,6 +60,7 @@ impl WorldSeedMatch {
 /// 
 /// # Returns
 /// Vector of all matches found in the range
+#[allow(dead_code)] // Legacy implementation, replaced by LookupSearcher trait
 pub fn find_world_seeds(
     valid_portal_seeds: &HashSet<i64>,
     start_world_seed: i64,

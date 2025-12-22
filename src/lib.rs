@@ -6,11 +6,15 @@
 //! 1. Search portal seed space (2^48) for valid portal seeds (~281 expected)
 //! 2. Find matching world seeds (2^64) that produce those portal seeds (~144k expected)
 
-pub mod lookup;
+pub mod reverse;
+pub mod reverse_cpu;
+pub mod reverse_gpu;
+pub mod reverse_searcher;
 pub mod rng;
 pub mod stronghold;
 
 // Re-export commonly used types for convenience
-pub use lookup::{find_world_seeds, WorldSeedMatch};
+pub use reverse::{find_world_seeds, WorldSeedMatch};
+pub use reverse_searcher::{ReverseResult, ReverseSearcher};
 pub use rng::{LegacyRandom, Xoroshiro128PlusPlus};
 pub use stronghold::{derive_portal_seed, generate_stronghold_positions, ChunkPos};
