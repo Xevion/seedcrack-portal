@@ -4,6 +4,7 @@
 //! mineshaft and trial chamber ports for the structures that decorate the chunk first, and the
 //! feature ports for the chunk's own decoration. Nothing here reads a recorded game snapshot.
 
+mod certificate;
 mod hook;
 mod terrain;
 
@@ -14,11 +15,14 @@ use crate::carver::{Adaptation, Carvers, TerrainPiece, shell_cells};
 use crate::features::order::{self, Analysis};
 use crate::features::{Decorator, FeatureTerrain, Planned};
 use crate::stronghold::ChunkPos;
-use crate::stronghold_gen::{Stronghold, portal_eye_requirements};
+use crate::stronghold_gen::{PieceKind, Stronghold, portal_eye_requirements};
 use crate::structures::jigsaw::JigsawStarts;
 use crate::structures::mineshaft::Mineshafts;
 use crate::structures::trial_chambers::TrialChambers;
 
+pub use certificate::{
+    Certificate, ChunkCertificate, ChunkOutcome, Dependence, ShellCell, Verdict, certify_portal,
+};
 pub use hook::{ChainStructures, HookReport};
 pub use terrain::ChainTerrain;
 
@@ -36,10 +40,13 @@ pub struct Certified {
     pub report: HookReport,
     /// Planned features of the chunk that the port does not run.
     pub unported: Vec<Planned>,
+    /// For each watched cell, the feature or structure that last changed it before the stronghold.
+    pub writers: Vec<Option<String>>,
 }
 
 /// Everything the chain keeps for one world seed, reusable across its strongholds.
 pub struct SeedState {
+    world_seed: i64,
     carvers: Carvers,
     decorator: Decorator,
     mineshafts: Mineshafts,
@@ -91,6 +98,7 @@ fn build_terrain<'a>(
 impl SeedState {
     pub fn try_new(world_seed: i64) -> Result<Self, &'static DataError> {
         Ok(Self {
+            world_seed,
             carvers: Carvers::try_new(world_seed)?,
             decorator: Decorator::try_new(world_seed)?,
             mineshafts: Mineshafts::try_new(world_seed)?,
@@ -112,6 +120,33 @@ impl SeedState {
             .collect()
     }
 
+    pub const fn world_seed(&self) -> i64 {
+        self.world_seed
+    }
+
+    /// The shell cells of `chunk` that draw from its stream when they are not air, each with the
+    /// index of its piece: every piece before the portal room except filler corridors, which
+    /// place their blocks without a selector box.
+    pub fn drawing_cells(
+        &self,
+        stronghold: &Stronghold,
+        chunk: ChunkPos,
+    ) -> Vec<([i32; 3], usize)> {
+        let config = self.carvers.config();
+        let mut seen = HashSet::new();
+        stronghold.pieces[..stronghold.portal_room]
+            .iter()
+            .enumerate()
+            .filter(|(_, piece)| !matches!(piece.kind, PieceKind::FillerCorridor { .. }))
+            .flat_map(|(index, piece)| {
+                shell_cells(&piece.bb, chunk, config)
+                    .into_iter()
+                    .map(move |cell| (cell, index))
+            })
+            .filter(|&(cell, _)| seen.insert(cell))
+            .collect()
+    }
+
     /// Decorates `chunk` alone and reads the stronghold's shell cells in it.
     ///
     /// `stronghold` must come from `generate_stronghold` at the game's start chunk: its pieces
@@ -129,6 +164,17 @@ impl SeedState {
         earlier: &[ChunkPos],
     ) -> Certified {
         let watch = self.watch_cells(stronghold, chunk);
+        self.certify_cells(stronghold, chunk, earlier, watch)
+    }
+
+    /// [`SeedState::certify_after`] over the given cells instead of the whole shell.
+    pub fn certify_cells(
+        &mut self,
+        stronghold: &Stronghold,
+        chunk: ChunkPos,
+        earlier: &[ChunkPos],
+        watch: Vec<[i32; 3]>,
+    ) -> Certified {
         let terrain = build_terrain(
             &mut self.carvers,
             &mut self.terrain_trial,
@@ -165,6 +211,7 @@ impl SeedState {
                 .into_iter()
                 .map(|(_, planned)| planned)
                 .collect(),
+            writers: alone.writers,
         }
     }
 
@@ -175,6 +222,17 @@ impl SeedState {
         chunk: ChunkPos,
     ) -> (Analysis, Vec<[i32; 3]>, HookReport) {
         let watch = self.watch_cells(stronghold, chunk);
+        let (analysis, report) = self.analyze_cells(stronghold, chunk, &watch);
+        (analysis, watch, report)
+    }
+
+    /// [`SeedState::analyze`] over the given cells instead of the whole shell.
+    pub fn analyze_cells(
+        &mut self,
+        stronghold: &Stronghold,
+        chunk: ChunkPos,
+        watch: &[[i32; 3]],
+    ) -> (Analysis, HookReport) {
         let terrain = build_terrain(
             &mut self.carvers,
             &mut self.terrain_trial,
@@ -188,7 +246,7 @@ impl SeedState {
             &mut self.city,
             boxes_of(stronghold),
         );
-        let analysis = order::analyze(&mut self.decorator, &terrain, chunk, &watch, &mut hook);
-        (analysis, watch, hook.report)
+        let analysis = order::analyze(&mut self.decorator, &terrain, chunk, watch, &mut hook);
+        (analysis, hook.report)
     }
 }

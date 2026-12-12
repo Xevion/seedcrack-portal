@@ -61,7 +61,9 @@ seedcrack-portal/
 │   ├── features/          # Geodes, dungeons, lava lakes, large dripstone, and whether decoration order matters
 │   ├── certify/           # The three above chained from a world seed: which shell cells are air when a stronghold places
 │   ├── portal_scan.rs     # Ties layout and eye check together
-│   └── scan_runner.rs     # `scan` command: ranges, checkpoints, output
+│   ├── certify/           # Shell air from the world seed, exact draw offsets, certificates
+│   ├── scan_runner.rs     # `scan` command: ranges, checkpoints, output
+│   └── certify_runner.rs  # `certify` command
 ├── tests/data/stronghold_truth/   # Real strongholds recorded from a 1.21.11 server
 ├── scripts/ground-truth/  # Server, in-process oracle, region-file and candidate verification tooling
 └── scripts/mcjar.ts       # MC source inspection tool
@@ -80,7 +82,39 @@ cargo run --release -- scan --resume
 cargo run --release -- scan --start 0 --count 20000 --eyes 7
 ```
 
-Each stronghold is generated at its predicted start chunk, and only strongholds whose prediction is likely to be real are scanned (`--max-pick`, see [Predicting the start chunk](#predicting-the-start-chunk)). Every candidate is then checked in-process against the game's biome search (`biome::StrongholdFinder`): candidates whose real start chunk is the one scanned are appended to `candidates.txt`, the others go to `candidates.shifted.txt` with their real start, because their layout is not the real one. The check reads worldgen data from the local 1.21.11 jar (`MC_JAR`, default the loom cache; `--skip-biome-check` turns it off). `scripts/ground-truth/verify_candidates.py` confirms a candidate on a real server.
+Each stronghold is generated at its predicted start chunk, and only strongholds whose prediction is likely to be real are scanned (`--max-pick`, see [Predicting the start chunk](#predicting-the-start-chunk)). Every candidate is then checked in-process against the game's biome search (`biome::StrongholdFinder`): candidates whose real start chunk is the one scanned are certified and appended to `candidates.txt` (or `candidates.failed.txt`, below), the others go to `candidates.shifted.txt` with their real start, because their layout is not the real one. The check reads worldgen data from the local 1.21.11 jar (`MC_JAR`, default the loom cache; `--skip-biome-check` turns it off). `scripts/ground-truth/verify_candidates.py` confirms a candidate on a real server.
+
+### Certificates
+
+The scan assumes every shell cell of the stronghold pieces before the portal room is solid, which makes its draw offset an upper bound: each such cell that is air when the stronghold places is one draw fewer (`generateBox` with `skipAir` only rolls the smooth-stone selector for non-air edge cells; nothing else in a stronghold piece rolls conditionally on air). The certifier computes which of those cells are air (terrain, mineshafts, trial chambers, geodes, monster rooms, lava lakes) from the world seed, takes them off each eye chunk's offset, and re-rolls the eyes at the exact offsets with the real decoration stream. It runs on a writer thread, once per confirmed candidate, so it never slows the scan loop.
+
+Every confirmed candidate is written with a certificate appended to its line, as `key=value` words:
+
+```
+-4009611042014201934 stronghold=0 start_chunk=103,72 eyes=12 frames=... verdict=certified cert_eyes=12/12 chunks=102,68(scanned=760,exact=760,air=0) unported=none scope=ported-features-only
+```
+
+| Word | Meaning |
+| --- | --- |
+| `verdict=certified` | Deterministic for the ported features: exact offsets, every required eye present. Goes to `candidates.txt`. |
+| `verdict=failed` | Deterministic for the ported features, but an eye is missing at the exact offsets. Goes to `<output>.failed.txt` (same line format), never dropped. |
+| `verdict=order-dependent` | The decoration order of neighbouring chunks can change the air cells. Goes to `candidates.txt` with `outcomes=` (enumerated outcomes), `passing=` (how many give every required eye), `enumerated=false` when too many neighbours conflict to enumerate, and `unmodelled=true` when structure writes of unknown value are involved, so the listed outcomes are not all. |
+| `uncertified reason=...` | Start chunk unconfirmed (`--skip-biome-check`) or worldgen data missing; goes to `candidates.txt` as scanned. |
+| `cert_eyes` | Eyes rolled at the exact offsets, over all 12 frames (a range over the outcomes when order-dependent). `eyes=` is the number of frames the scan required. |
+| `chunks` | Per eye chunk: `x,z(scanned=<offset the scan used>,exact=<offset after air cells>,air=<air cells that drew nothing>)`; `a|b` lists distinct values across outcomes. |
+| `unported` | Features the 3x3 around the eye chunks plans that the port does not run, as `count[names]`. |
+
+"Deterministic for the ported features" is all a certificate claims: unported features and unmodelled structure writes are listed, not guessed, and nothing here is an in-game observation. A server run (`verify_candidates.py`) is still the check that settles a candidate.
+
+`certify` prints the full certificate, with every air cell, its piece and what made it air, to audit any line by hand:
+
+```bash
+# One stronghold of a world seed
+cargo run --release -- certify 6069163447835702374 --stronghold 10
+
+# Every line of a candidate file, one certificate line each
+cargo run --release -- certify --input candidates.txt --brief
+```
 
 A checkpoint written by a scan of ring positions, from before start chunks were predicted, cannot be resumed; start a new scan.
 
@@ -100,6 +134,7 @@ What the tests pin down:
 - The predicted start chunk against the biome search, for about 2,000 strongholds and the 30 recorded ones, wherever the prediction is certain
 - The certifier chain (`certify/`) against the game's shell air for 29 strongholds, from the world seed alone (`tests/chain_oracle.rs`); `examples/chain_compare.rs` runs it over a whole oracle dump
 - The known 12-eye seed `-4009611042014201934` is recovered from its predicted start chunk, on the CPU and the GPU
+- Certificates: the known seed and the two server-confirmed seeds roll 12 eyes, and the exact offsets reproduce the eyes recorded from real strongholds where air cells in the shell moved the offset (`tests/certificate.rs`)
 
 ## Performance
 

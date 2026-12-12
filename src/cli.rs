@@ -1,6 +1,6 @@
 //! Command-line interface definitions
 
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use std::path::PathBuf;
 
 use seedcrack::biome::MAX_PICK;
@@ -32,7 +32,8 @@ pub enum Command {
         #[arg(short = 'j', long)]
         threads: Option<usize>,
 
-        /// File that candidate world seeds are appended to [default: candidates.txt, or the
+        /// File that candidate world seeds are appended to, with their certificates; failed
+        /// certificates go to a `.failed.txt` file beside it [default: candidates.txt, or the
         /// checkpoint's on --resume]
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -63,5 +64,33 @@ pub enum Command {
         /// Keep candidates whose stronghold the game does not start at the chunk scanned
         #[arg(long)]
         skip_biome_check: bool,
+    },
+
+    /// Certify candidates: re-roll their portal eyes at the exact draw offsets
+    ///
+    /// Computes from the world seed which shell cells of the stronghold's earlier pieces are air,
+    /// and prints the certificate: its verdict, the offsets scanned and exact per eye chunk, and
+    /// every air cell with its cause. The verdict is deterministic for the ported features only.
+    #[command(group(ArgGroup::new("target").required(true).args(["seed", "input"])))]
+    Certify {
+        /// World seed to certify; needs --stronghold
+        #[arg(allow_negative_numbers = true, requires = "stronghold")]
+        seed: Option<i64>,
+
+        /// Index of the stronghold (0..=127)
+        #[arg(short, long, requires = "seed")]
+        stronghold: Option<usize>,
+
+        /// File of candidate lines to certify, as `scan` writes them (`-` for stdin)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+
+        /// Frames that must have eyes [default: 12, or each candidate line's `eyes=`]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=12))]
+        eyes: Option<u32>,
+
+        /// One certificate line per candidate instead of the full report
+        #[arg(long)]
+        brief: bool,
     },
 }

@@ -16,7 +16,7 @@ from gen_truth import SERVER, JAVA, write_props
 
 
 def parse(line):
-    m = re.match(r"(-?\d+) stronghold=(\d+) start_chunk=(-?\d+),(-?\d+) eyes=(\d+) frames=(.*)", line)
+    m = re.match(r"(-?\d+) stronghold=(\d+) start_chunk=(-?\d+),(-?\d+) eyes=(\d+) frames=(\S+)", line)
     seed, idx, cx, cz, eyes, frames = m.groups()
     pts = [tuple(int(v) for v in f.split(",")) for f in frames.split(";")]
     return int(seed), int(idx), int(cx), int(cz), int(eyes), pts

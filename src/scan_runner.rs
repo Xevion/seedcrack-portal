@@ -5,12 +5,15 @@ use std::fmt::Debug;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use rayon::prelude::*;
 use seedcrack::biome::{DataError, MAX_PICK, StrongholdFinder};
+use seedcrack::certify::{Verdict, certify_portal};
 use seedcrack::portal_scan::{Candidate, LOW_BITS, scan_low48_eyes};
 use seedcrack::scan_gpu::{GpuError, GpuScanner, JobBatch};
+use seedcrack::stronghold::ChunkPos;
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu};
 
@@ -66,6 +69,8 @@ pub enum ScanError {
     RingCheckpoint { path: PathBuf },
     #[snafu(display("GPU scan failed"))]
     Gpu { source: GpuError },
+    #[snafu(display("the certificate writer stopped before the scan finished"))]
+    WriterStopped,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +80,9 @@ struct ScanCheckpoint {
     candidates: u64,
     #[serde(default)]
     shifted: u64,
+    /// Candidates whose certificate failed; kept in a file of their own.
+    #[serde(default)]
+    failed: u64,
     /// Absent in checkpoints written before these were recorded.
     #[serde(default)]
     eyes: Option<u32>,
@@ -151,8 +159,7 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
     if check_biome {
         StrongholdFinder::try_new(0).context(scan_error::BiomeData)?;
     }
-    let (mut next, end, mut total_candidates, mut total_shifted, eyes, output, max_pick) = if resume
-    {
+    let (mut next, end, totals, eyes, output, max_pick) = if resume {
         let text = fs::read_to_string(checkpoint_path).context(scan_error::ReadCheckpoint {
             path: checkpoint_path,
         })?;
@@ -169,25 +176,36 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
         let eyes = resume_setting("--eyes", options.eyes, ck.eyes)?;
         let output = resume_setting("--output", options.output.clone(), ck.output)?;
         let max_pick = resume_setting("--max-pick", options.max_pick, ck.max_pick)?;
-        (
-            ck.next_low48,
-            ck.end_low48,
-            ck.candidates,
-            ck.shifted,
-            eyes,
-            output,
-            max_pick,
-        )
+        let totals = Totals {
+            candidates: ck.candidates,
+            shifted: ck.shifted,
+            failed: ck.failed,
+        };
+        (ck.next_low48, ck.end_low48, totals, eyes, output, max_pick)
     } else {
         let end = start.saturating_add(count.unwrap_or(space)).min(space);
         let output = options.output.clone();
-        (start, end, 0, 0, options.eyes, output, options.max_pick)
+        (
+            start,
+            end,
+            Totals::default(),
+            options.eyes,
+            output,
+            options.max_pick,
+        )
     };
     let eyes = eyes.unwrap_or(DEFAULT_EYES);
     let max_pick = max_pick.unwrap_or(DEFAULT_MAX_PICK);
     let output = output.unwrap_or_else(|| PathBuf::from(DEFAULT_OUTPUT));
     let output = output.as_path();
-    let shifted_path = output.with_extension("shifted.txt");
+    let sinks = Sinks {
+        output,
+        shifted: output.with_extension("shifted.txt"),
+        failed: output.with_extension("failed.txt"),
+        checkpoint: checkpoint_path,
+    };
+    let mut confirmed = totals.candidates + totals.failed;
+    let mut total_shifted = totals.shifted;
 
     let mut gpu = if force_cpu {
         None
@@ -222,7 +240,8 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
     );
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Work)>(1);
-    std::thread::scope(|scope| -> Result<(), ScanError> {
+    let (batch_tx, batch_rx) = std::sync::mpsc::channel::<Batch>();
+    let totals = std::thread::scope(|scope| -> Result<Totals, ScanError> {
         let pool = &pool;
         let use_gpu = gpu.is_some();
         let first = next;
@@ -261,84 +280,90 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
                 lo = hi;
             }
         });
-
-        let mut record = |hi: u64, mut found: Vec<Candidate>, layouts: u64| {
-            found.sort_by_key(|c| (c.world_seed, c.stronghold_index));
-            let shifted = if check_biome {
-                let (kept, shifted) = split_shifted(pool, found);
-                found = kept;
-                shifted
-            } else {
-                Vec::new()
-            };
-            append_candidates(output, &found, eyes)?;
-            append_shifted(&shifted_path, &shifted, eyes)?;
-
-            total_candidates += found.len() as u64;
-            total_shifted += shifted.len() as u64;
-            layouts_this_run += layouts;
-            next = hi;
-
-            let ck = ScanCheckpoint {
-                next_low48: next,
-                end_low48: end,
-                candidates: total_candidates,
-                shifted: total_shifted,
-                eyes: Some(eyes),
-                output: Some(output.to_owned()),
-                max_pick: Some(max_pick),
-            };
-            let json = serde_json::to_string(&ck).context(scan_error::EncodeCheckpoint)?;
-            write_atomic(checkpoint_path, json.as_bytes()).context(
-                scan_error::WriteCheckpoint {
-                    path: checkpoint_path,
-                },
-            )?;
-
-            let checks = layouts_this_run * WORLD_SEEDS_PER_LOW48;
-            let rate = checks as f64 / started.elapsed().as_secs_f64();
-            eprintln!(
-                "low48 {next}/{end} | {} portals/s | {} candidates | {} shifted",
-                format_rate(rate),
-                total_candidates,
-                total_shifted
-            );
-            Ok::<(), ScanError>(())
+        let settings = WriterSettings {
+            eyes,
+            max_pick,
+            end,
+            certify: check_biome,
         };
+        let sinks = &sinks;
+        let writer = scope.spawn(move || write_batches(&batch_rx, totals, &settings, sinks));
 
-        // Where each batch on the GPU ends; a batch is submitted before the one ahead is awaited
-        let mut on_gpu = VecDeque::new();
-        for (hi, work) in rx {
-            match (work, &mut gpu) {
-                (Work::Layouts(batch), Some(gpu)) => {
-                    on_gpu.push_back(hi);
-                    gpu.submit(batch).context(scan_error::Gpu)?;
-                    if on_gpu.len() > 1
-                        && let Some((batch, found)) = gpu.finish().context(scan_error::Gpu)?
-                        && let Some(hi) = on_gpu.pop_front()
-                    {
-                        record(hi, found, batch.len() as u64)?;
+        let produced = (|| {
+            let mut record = |hi: u64, mut found: Vec<Candidate>, layouts: u64| {
+                found.sort_by_key(|c| (c.world_seed, c.stronghold_index));
+                let shifted = if check_biome {
+                    let (kept, shifted) = split_shifted(pool, found);
+                    found = kept;
+                    shifted
+                } else {
+                    Vec::new()
+                };
+                confirmed += found.len() as u64;
+                total_shifted += shifted.len() as u64;
+                layouts_this_run += layouts;
+                next = hi;
+                batch_tx
+                    .send(Batch {
+                        next,
+                        kept: found,
+                        shifted,
+                    })
+                    .map_err(|_| ScanError::WriterStopped)?;
+
+                let checks = layouts_this_run * WORLD_SEEDS_PER_LOW48;
+                let rate = checks as f64 / started.elapsed().as_secs_f64();
+                eprintln!(
+                    "low48 {next}/{end} | {} portals/s | {confirmed} candidates | {total_shifted} shifted",
+                    format_rate(rate),
+                );
+                Ok::<(), ScanError>(())
+            };
+
+            // Where each batch on the GPU ends; a batch is submitted before the one ahead is awaited
+            let mut on_gpu = VecDeque::new();
+            for (hi, work) in rx {
+                match (work, &mut gpu) {
+                    (Work::Layouts(batch), Some(gpu)) => {
+                        on_gpu.push_back(hi);
+                        gpu.submit(batch).context(scan_error::Gpu)?;
+                        if on_gpu.len() > 1
+                            && let Some((batch, found)) = gpu.finish().context(scan_error::Gpu)?
+                            && let Some(hi) = on_gpu.pop_front()
+                        {
+                            record(hi, found, batch.len() as u64)?;
+                        }
                     }
+                    (Work::Found(found, layouts), _) => record(hi, found, layouts)?,
+                    (Work::Layouts(_), None) => unreachable!("layouts are only built for the GPU"),
                 }
-                (Work::Found(found, layouts), _) => record(hi, found, layouts)?,
-                (Work::Layouts(_), None) => unreachable!("layouts are only built for the GPU"),
             }
-        }
-        if let Some(gpu) = &mut gpu {
-            while let Some((batch, found)) = gpu.finish().context(scan_error::Gpu)?
-                && let Some(hi) = on_gpu.pop_front()
-            {
-                record(hi, found, batch.len() as u64)?;
+            if let Some(gpu) = &mut gpu {
+                while let Some((batch, found)) = gpu.finish().context(scan_error::Gpu)?
+                    && let Some(hi) = on_gpu.pop_front()
+                {
+                    record(hi, found, batch.len() as u64)?;
+                }
             }
-        }
-        Ok(())
+            Ok::<(), ScanError>(())
+        })();
+        drop(batch_tx);
+        let written = writer
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        // A writer that stopped on an error is the cause of any send failure
+        let totals = written?;
+        produced?;
+        Ok(totals)
     })?;
 
-    let checked = total_candidates + total_shifted;
+    let checked = totals.candidates + totals.failed + totals.shifted;
     if check_biome && checked > 0 {
+        let real = totals.candidates + totals.failed;
         eprintln!(
-            "{total_candidates} of {checked} candidates ({:.1}%) really start at the chunk scanned",
-            100.0 * total_candidates as f64 / checked as f64
+            "{real} of {checked} candidates ({:.1}%) really start at the chunk scanned; {} failed their certificate",
+            100.0 * real as f64 / checked as f64,
+            totals.failed
         );
     }
     Ok(())
@@ -354,6 +379,37 @@ enum Work {
 struct Shifted {
     candidate: Candidate,
     start: (i32, i32),
+}
+
+/// Candidates and checkpoint position of one block, handed to the writer.
+struct Batch {
+    next: u64,
+    kept: Vec<Candidate>,
+    shifted: Vec<Shifted>,
+}
+
+/// What a scan has written so far.
+#[derive(Default)]
+struct Totals {
+    /// Candidates in the output file, certified or not.
+    candidates: u64,
+    shifted: u64,
+    failed: u64,
+}
+
+struct Sinks<'a> {
+    output: &'a Path,
+    shifted: PathBuf,
+    failed: PathBuf,
+    checkpoint: &'a Path,
+}
+
+struct WriterSettings {
+    eyes: u32,
+    max_pick: u32,
+    end: u64,
+    /// False when start chunks were not confirmed, so no certificate can be issued.
+    certify: bool,
 }
 
 fn split_shifted(
@@ -398,6 +454,82 @@ fn candidate_line(c: &Candidate, eyes: u32) -> String {
     )
 }
 
+/// The certificate words appended to a candidate's line, and its verdict when it has one.
+fn certificate_words(c: &Candidate, eyes: u32, certify: bool) -> (String, Option<Verdict>) {
+    if !certify {
+        return (
+            "uncertified reason=start-chunk-unconfirmed".to_owned(),
+            None,
+        );
+    }
+    match certify_portal(c.world_seed, ChunkPos::new(c.chunk_x, c.chunk_z), eyes) {
+        Ok(certificate) => (certificate.summary(), Some(certificate.verdict)),
+        Err(_) => (
+            "uncertified reason=worldgen-data-unavailable".to_owned(),
+            None,
+        ),
+    }
+}
+
+/// Appends each block's lines, then its checkpoint, so a checkpoint never runs ahead of the
+/// candidates it covers. Certifying happens here, away from the scan loop.
+fn write_batches(
+    batches: &Receiver<Batch>,
+    mut totals: Totals,
+    settings: &WriterSettings,
+    sinks: &Sinks<'_>,
+) -> Result<Totals, ScanError> {
+    for batch in batches {
+        let mut kept = Vec::new();
+        let mut failed = Vec::new();
+        for candidate in &batch.kept {
+            let (words, verdict) = certificate_words(candidate, settings.eyes, settings.certify);
+            let line = format!("{} {words}", candidate_line(candidate, settings.eyes));
+            if verdict == Some(Verdict::Failed) {
+                println!("FAILED {line}");
+                failed.push(line);
+            } else {
+                println!("CANDIDATE {line}");
+                kept.push(line);
+            }
+        }
+        let shifted: Vec<String> = batch
+            .shifted
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} real_start={},{}",
+                    candidate_line(&s.candidate, settings.eyes),
+                    s.start.0,
+                    s.start.1
+                )
+            })
+            .collect();
+        append_lines(sinks.output, &kept)?;
+        append_lines(&sinks.failed, &failed)?;
+        append_lines(&sinks.shifted, &shifted)?;
+        totals.candidates += kept.len() as u64;
+        totals.failed += failed.len() as u64;
+        totals.shifted += shifted.len() as u64;
+
+        let ck = ScanCheckpoint {
+            next_low48: batch.next,
+            end_low48: settings.end,
+            candidates: totals.candidates,
+            shifted: totals.shifted,
+            failed: totals.failed,
+            eyes: Some(settings.eyes),
+            output: Some(sinks.output.to_owned()),
+            max_pick: Some(settings.max_pick),
+        };
+        let json = serde_json::to_string(&ck).context(scan_error::EncodeCheckpoint)?;
+        write_atomic(sinks.checkpoint, json.as_bytes()).context(scan_error::WriteCheckpoint {
+            path: sinks.checkpoint,
+        })?;
+    }
+    Ok(totals)
+}
+
 /// Replaces `path` through a synced temp file, so a crash leaves the old or the new contents.
 fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut temp = path.as_os_str().to_owned();
@@ -422,29 +554,6 @@ fn append_lines(path: &Path, lines: &[String]) -> Result<(), ScanError> {
         .iter()
         .try_for_each(|line| writeln!(file, "{line}"))
         .context(scan_error::AppendOutput { path })
-}
-
-fn append_candidates(output: &Path, found: &[Candidate], eyes: u32) -> Result<(), ScanError> {
-    let lines: Vec<String> = found.iter().map(|c| candidate_line(c, eyes)).collect();
-    for line in &lines {
-        println!("CANDIDATE {line}");
-    }
-    append_lines(output, &lines)
-}
-
-fn append_shifted(path: &Path, shifted: &[Shifted], eyes: u32) -> Result<(), ScanError> {
-    let lines: Vec<String> = shifted
-        .iter()
-        .map(|s| {
-            format!(
-                "{} real_start={},{}",
-                candidate_line(&s.candidate, eyes),
-                s.start.0,
-                s.start.1
-            )
-        })
-        .collect();
-    append_lines(path, &lines)
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+mod certify_runner;
 mod cli;
 mod parse;
 mod scan_runner;
@@ -6,13 +7,22 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+use snafu::Snafu;
+
+use crate::certify_runner::{CertifyError, CertifyOptions, Target, run_certify};
 use crate::cli::{Args, Command};
-use crate::scan_runner::{ScanOptions, run_scan};
+use crate::scan_runner::{ScanError, ScanOptions, run_scan};
 
-fn main() -> ExitCode {
-    let args = Args::parse();
+#[derive(Debug, Snafu)]
+enum CliError {
+    #[snafu(transparent)]
+    Scan { source: ScanError },
+    #[snafu(transparent)]
+    Certify { source: CertifyError },
+}
 
-    let result = match args.command {
+fn run(command: Command) -> Result<(), CliError> {
+    match command {
         Command::Scan {
             start,
             count,
@@ -35,8 +45,28 @@ fn main() -> ExitCode {
             eyes,
             max_pick,
             check_biome: !skip_biome_check,
-        }),
-    };
+        })?,
+        Command::Certify {
+            seed,
+            stronghold,
+            input,
+            eyes,
+            brief,
+        } => run_certify(&CertifyOptions {
+            target: match (seed, stronghold, input) {
+                (Some(seed), Some(stronghold), _) => Target::Stronghold { seed, stronghold },
+                (.., Some(path)) => Target::Lines(path),
+                _ => unreachable!("clap requires a seed with a stronghold, or an input"),
+            },
+            eyes,
+            brief,
+        })?,
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let result = run(Args::parse().command);
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

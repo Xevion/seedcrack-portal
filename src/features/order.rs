@@ -22,7 +22,7 @@
 //! two chunks, each with its own shell. A chunk that is not decorated first sees what the
 //! chunks decorated before it wrote, so [`decorate_after`] takes those as `earlier`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::decorate::{Decorator, Planned, StructureHook};
 use super::region::{FeatureTerrain, Region};
@@ -91,6 +91,7 @@ struct Footprint {
 
 struct Simulation {
     outcome: Outcome,
+    writers: Vec<Option<String>>,
     footprints: BTreeMap<(i32, i32), Footprint>,
     unported: Vec<(ChunkPos, Planned)>,
 }
@@ -108,6 +109,7 @@ fn simulate<T: FeatureTerrain, H: StructureHook<T>>(
     let mut footprints = BTreeMap::new();
     let mut unported = Vec::new();
     let mut outcome = Outcome { air: Vec::new() };
+    let mut writers = Vec::new();
     for &chunk in order.iter().chain(std::iter::once(&center)) {
         let is_center = chunk == center;
         let mark = region.writes.len();
@@ -126,6 +128,7 @@ fn simulate<T: FeatureTerrain, H: StructureHook<T>>(
                     .map(|&[x, y, z]| region.block(x, y, z).is_air())
                     .collect(),
             };
+            writers = last_writers(&region, watch);
         }
         let mut footprint = Footprint {
             reads: region.take_reads(),
@@ -147,9 +150,27 @@ fn simulate<T: FeatureTerrain, H: StructureHook<T>>(
     }
     Simulation {
         outcome,
+        writers,
         footprints,
         unported,
     }
+}
+
+/// The feature or structure that last changed each cell of `watch`, if any did.
+fn last_writers<T: FeatureTerrain>(
+    region: &Region<'_, T>,
+    watch: &[[i32; 3]],
+) -> Vec<Option<String>> {
+    let last: HashMap<[i32; 3], usize> = region
+        .writes
+        .iter()
+        .filter(|write| write.changed)
+        .map(|write| (write.pos, write.call))
+        .collect();
+    watch
+        .iter()
+        .map(|pos| last.get(pos).map(|&call| region.calls[call].name.clone()))
+        .collect()
 }
 
 /// The cells of the boxes that lie in the chunk's columns, where structures are clipped to.
@@ -185,6 +206,8 @@ fn opaque_conflict(a: &Footprint, b: &Footprint) -> bool {
 #[derive(Debug)]
 pub struct Decorated {
     pub outcome: Outcome,
+    /// For each watched cell, the name of the feature or structure that last changed it.
+    pub writers: Vec<Option<String>>,
     /// Planned features of the decorated chunks that the port does not run.
     pub unported: Vec<(ChunkPos, Planned)>,
 }
@@ -203,6 +226,7 @@ pub fn decorate_after<T: FeatureTerrain, H: StructureHook<T>>(
     let run = simulate(decorator, terrain, earlier, center, watch, hook);
     Decorated {
         outcome: run.outcome,
+        writers: run.writers,
         unported: run.unported,
     }
 }
