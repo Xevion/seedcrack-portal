@@ -1,13 +1,13 @@
 //! Worldgen JSON read at runtime from a local Minecraft jar; none of it is stored in this repo.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde_json::Value;
+use snafu::{ResultExt, Snafu};
 use zip::ZipArchive;
 
 use super::noise::NoiseParameters;
@@ -18,33 +18,37 @@ const BIOME_TAG_DIR: &str = "data/minecraft/tags/worldgen/biome/";
 const NOISE_SETTINGS: &str = "data/minecraft/worldgen/noise_settings/overworld.json";
 const STRONGHOLD_SET: &str = "data/minecraft/worldgen/structure_set/strongholds.json";
 
-#[derive(Debug)]
+#[derive(Debug, Snafu)]
+#[snafu(module, context(suffix(false)), visibility(pub(crate)))]
 pub enum DataError {
     /// No candidate jar held the overworld noise settings.
-    NoJar(Vec<PathBuf>),
-    Io(PathBuf, std::io::Error),
-    Zip(PathBuf, zip::result::ZipError),
-    Json(String, serde_json::Error),
+    #[snafu(display(
+        "no Minecraft 1.21.11 jar with worldgen data found; set MC_JAR to one. tried: {tried:?}"
+    ))]
+    NoJar { tried: Vec<PathBuf> },
+    #[snafu(display("cannot read {}", path.display()))]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[snafu(display("cannot read {} as a jar", path.display()))]
+    Zip {
+        path: PathBuf,
+        source: zip::result::ZipError,
+    },
+    #[snafu(display("{entry} is not valid JSON"))]
+    Json {
+        entry: String,
+        source: serde_json::Error,
+    },
     /// A file or field the jar was expected to hold is absent or has another shape.
-    Malformed(String),
+    #[snafu(display("unexpected worldgen data: {why}"))]
+    Malformed { why: String },
 }
 
-impl fmt::Display for DataError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoJar(tried) => write!(
-                f,
-                "no Minecraft 1.21.11 jar with worldgen data found; set MC_JAR to one. tried: {tried:?}"
-            ),
-            Self::Io(path, why) => write!(f, "cannot read {}: {why}", path.display()),
-            Self::Zip(path, why) => write!(f, "cannot read {} as a jar: {why}", path.display()),
-            Self::Json(entry, why) => write!(f, "{entry} is not valid JSON: {why}"),
-            Self::Malformed(why) => write!(f, "unexpected worldgen data: {why}"),
-        }
-    }
+pub(crate) fn malformed(why: impl Into<String>) -> DataError {
+    DataError::Malformed { why: why.into() }
 }
-
-impl std::error::Error for DataError {}
 
 /// Where the concentric-rings stronghold placement puts its positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,21 +80,24 @@ impl WorldgenData {
                 if path.is_file() {
                     match Self::load(path) {
                         Ok(data) => return Ok(data),
-                        Err(DataError::Malformed(why)) => malformed = Some(why),
+                        Err(DataError::Malformed { why }) => malformed = Some(why),
                         Err(other) => return Err(other),
                     }
                 }
             }
-            Err(malformed.map_or(DataError::NoJar(candidates), DataError::Malformed))
+            Err(
+                malformed.map_or(DataError::NoJar { tried: candidates }, |why| {
+                    DataError::Malformed { why }
+                }),
+            )
         })
         .as_ref()
     }
 
     /// Reads one jar; `Malformed` when it lacks the 1.21.11 overworld data.
     pub fn load(jar: &Path) -> Result<Self, DataError> {
-        let file = File::open(jar).map_err(|why| DataError::Io(jar.to_owned(), why))?;
-        let mut archive =
-            ZipArchive::new(file).map_err(|why| DataError::Zip(jar.to_owned(), why))?;
+        let file = File::open(jar).context(data_error::Io { path: jar })?;
+        let mut archive = ZipArchive::new(file).context(data_error::Zip { path: jar })?;
 
         let mut noises = HashMap::new();
         let mut density_functions = HashMap::new();
@@ -100,7 +107,7 @@ impl WorldgenData {
         for index in 0..archive.len() {
             let mut entry = archive
                 .by_index(index)
-                .map_err(|why| DataError::Zip(jar.to_owned(), why))?;
+                .context(data_error::Zip { path: jar })?;
             let Ok(name) = entry.name().map(|name| name.into_owned()) else {
                 continue;
             };
@@ -116,14 +123,13 @@ impl WorldgenData {
             let mut text = String::new();
             entry
                 .read_to_string(&mut text)
-                .map_err(|why| DataError::Io(jar.to_owned(), why))?;
+                .context(data_error::Io { path: jar })?;
             let value: Value =
-                serde_json::from_str(&text).map_err(|why| DataError::Json(name.clone(), why))?;
+                serde_json::from_str(&text).context(data_error::Json { entry: &name })?;
             if let Some(key) = name.strip_prefix(NOISE_DIR) {
                 noises.insert(
                     stem(key),
-                    noise_parameters(&value)
-                        .ok_or_else(|| DataError::Malformed(format!("noise {name}")))?,
+                    noise_parameters(&value).ok_or_else(|| malformed(format!("noise {name}")))?,
                 );
             } else if let Some(key) = name.strip_prefix(DENSITY_DIR) {
                 density_functions.insert(stem(key), value);
@@ -132,16 +138,14 @@ impl WorldgenData {
             } else if name == NOISE_SETTINGS {
                 router = value.get("noise_router").cloned();
                 if value.get("legacy_random_source").and_then(Value::as_bool) != Some(false) {
-                    return Err(DataError::Malformed(
-                        "the overworld uses the legacy random source".to_owned(),
-                    ));
+                    return Err(malformed("the overworld uses the legacy random source"));
                 }
             } else {
                 rings_json = Some(value);
             }
         }
 
-        let missing = |what: &str| DataError::Malformed(format!("{} has no {what}", jar.display()));
+        let missing = |what: &str| malformed(format!("{} has no {what}", jar.display()));
         let router = router.ok_or_else(|| missing("overworld noise settings"))?;
         let rings_json = rings_json.ok_or_else(|| missing("stronghold structure set"))?;
         let placement = &rings_json["placement"];
@@ -149,7 +153,7 @@ impl WorldgenData {
             placement[field]
                 .as_i64()
                 .and_then(|value| i32::try_from(value).ok())
-                .ok_or_else(|| DataError::Malformed(format!("strongholds placement {field}")))
+                .ok_or_else(|| malformed(format!("strongholds placement {field}")))
         };
         let rings = RingsPlacement {
             distance: int("distance")?,
@@ -159,7 +163,7 @@ impl WorldgenData {
         let tag = placement["preferred_biomes"]
             .as_str()
             .and_then(|tag| tag.strip_prefix('#'))
-            .ok_or_else(|| DataError::Malformed("strongholds preferred_biomes".to_owned()))?;
+            .ok_or_else(|| malformed("strongholds preferred_biomes"))?;
         let mut preferred_biomes = HashSet::new();
         expand_tag(tag, &tags, &mut preferred_biomes)?;
 
@@ -215,11 +219,11 @@ fn expand_tag(
         .get(strip_namespace(tag))
         .and_then(|tag| tag.get("values"))
         .and_then(Value::as_array)
-        .ok_or_else(|| DataError::Malformed(format!("biome tag {tag}")))?;
+        .ok_or_else(|| malformed(format!("biome tag {tag}")))?;
     for value in values {
         let entry = value
             .as_str()
-            .ok_or_else(|| DataError::Malformed(format!("biome tag {tag} entry")))?;
+            .ok_or_else(|| malformed(format!("biome tag {tag} entry")))?;
         match entry.strip_prefix('#') {
             Some(nested) => expand_tag(nested, tags, into)?,
             None => {

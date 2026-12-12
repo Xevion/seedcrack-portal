@@ -6,13 +6,45 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rayon::prelude::*;
-use seedcrack::biome::StrongholdFinder;
+use seedcrack::biome::{DataError, StrongholdFinder};
 use seedcrack::portal_scan::{Candidate, LOW_BITS, scan_low48_eyes};
-use seedcrack::scan_gpu::{GpuScanner, JobBatch};
+use seedcrack::scan_gpu::{GpuError, GpuScanner, JobBatch};
 use serde::{Deserialize, Serialize};
+use snafu::{ResultExt, Snafu};
 
 const WORLD_SEEDS_PER_LOW48: u64 = 1 << 16;
 const STRONGHOLDS_PER_WORLD: u64 = 128;
+
+#[derive(Debug, Snafu)]
+#[snafu(module, context(suffix(false)))]
+pub enum ScanError {
+    #[snafu(display("biome check unavailable; pass --skip-biome-check to scan without it"))]
+    BiomeData { source: &'static DataError },
+    #[snafu(display("cannot read checkpoint {}", path.display()))]
+    ReadCheckpoint {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[snafu(display("checkpoint {} is not valid", path.display()))]
+    ParseCheckpoint {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[snafu(display("cannot write checkpoint {}", path.display()))]
+    WriteCheckpoint {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[snafu(display("cannot append to {}", path.display()))]
+    AppendOutput {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[snafu(display("cannot start the layout thread pool"))]
+    ThreadPool { source: rayon::ThreadPoolBuildError },
+    #[snafu(display("GPU scan failed"))]
+    Gpu { source: GpuError },
+}
 
 #[derive(Serialize, Deserialize)]
 struct ScanCheckpoint {
@@ -43,7 +75,7 @@ pub struct ScanOptions {
     pub check_biome: bool,
 }
 
-pub fn run_scan(options: &ScanOptions) -> Result<(), String> {
+pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
     let ScanOptions {
         start,
         count,
@@ -57,16 +89,18 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), String> {
     let output = options.output.as_path();
     let checkpoint_path = options.checkpoint.as_path();
     let space = 1u64 << LOW_BITS;
-    if check_biome && let Err(why) = StrongholdFinder::try_new(0) {
-        return Err(format!(
-            "biome check unavailable ({why}); set MC_JAR to a 1.21.11 jar or pass --skip-biome-check"
-        ));
+    if check_biome {
+        StrongholdFinder::try_new(0).context(scan_error::BiomeData)?;
     }
     let shifted_path = output.with_extension("shifted.txt");
     let (mut next, end, mut total_candidates, mut total_shifted) = if resume {
-        let text = fs::read_to_string(checkpoint_path)
-            .map_err(|e| format!("cannot read {}: {e}", checkpoint_path.display()))?;
-        let ck: ScanCheckpoint = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let text = fs::read_to_string(checkpoint_path).context(scan_error::ReadCheckpoint {
+            path: checkpoint_path,
+        })?;
+        let ck: ScanCheckpoint =
+            serde_json::from_str(&text).context(scan_error::ParseCheckpoint {
+                path: checkpoint_path,
+            })?;
         (ck.next_low48, ck.end_low48, ck.candidates, ck.shifted)
     } else {
         let end = start.saturating_add(count.unwrap_or(space)).min(space);
@@ -88,7 +122,7 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), String> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
-        .map_err(|e| e.to_string())?;
+        .context(scan_error::ThreadPool)?;
     let block = if gpu.is_some() {
         128
     } else {
@@ -103,7 +137,7 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), String> {
     );
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, u64, Work)>(1);
-    std::thread::scope(|scope| -> Result<(), String> {
+    std::thread::scope(|scope| -> Result<(), ScanError> {
         let pool = &pool;
         let use_gpu = gpu.is_some();
         let first = next;
@@ -142,7 +176,7 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), String> {
 
         for (lo, hi, work) in rx {
             let mut found = match (work, &gpu) {
-                (Work::Layouts(batch), Some(gpu)) => gpu.scan(&batch)?,
+                (Work::Layouts(batch), Some(gpu)) => gpu.scan(&batch).context(scan_error::Gpu)?,
                 (Work::Found(found), _) => found,
                 (Work::Layouts(_), None) => unreachable!("layouts are only built for the GPU"),
             };
@@ -168,11 +202,10 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), String> {
                 candidates: total_candidates,
                 shifted: total_shifted,
             };
-            fs::write(
-                checkpoint_path,
-                serde_json::to_string(&ck).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| format!("cannot write {}: {e}", checkpoint_path.display()))?;
+            let json = serde_json::to_string(&ck).expect("checkpoint serializes");
+            fs::write(checkpoint_path, json).context(scan_error::WriteCheckpoint {
+                path: checkpoint_path,
+            })?;
 
             let checks = done_this_run * WORLD_SEEDS_PER_LOW48 * STRONGHOLDS_PER_WORLD;
             let rate = checks as f64 / started.elapsed().as_secs_f64();
@@ -240,7 +273,7 @@ fn candidate_line(c: &Candidate, eyes: u32) -> String {
     )
 }
 
-fn append_lines(path: &Path, lines: &[String]) -> Result<(), String> {
+fn append_lines(path: &Path, lines: &[String]) -> Result<(), ScanError> {
     if lines.is_empty() {
         return Ok(());
     }
@@ -248,14 +281,14 @@ fn append_lines(path: &Path, lines: &[String]) -> Result<(), String> {
         .create(true)
         .append(true)
         .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    for line in lines {
-        writeln!(file, "{line}").map_err(|e| e.to_string())?;
-    }
-    Ok(())
+        .context(scan_error::AppendOutput { path })?;
+    lines
+        .iter()
+        .try_for_each(|line| writeln!(file, "{line}"))
+        .context(scan_error::AppendOutput { path })
 }
 
-fn append_candidates(output: &Path, found: &[Candidate], eyes: u32) -> Result<(), String> {
+fn append_candidates(output: &Path, found: &[Candidate], eyes: u32) -> Result<(), ScanError> {
     let lines: Vec<String> = found.iter().map(|c| candidate_line(c, eyes)).collect();
     for line in &lines {
         println!("CANDIDATE {line}");
@@ -263,7 +296,7 @@ fn append_candidates(output: &Path, found: &[Candidate], eyes: u32) -> Result<()
     append_lines(output, &lines)
 }
 
-fn append_shifted(path: &Path, shifted: &[Shifted], eyes: u32) -> Result<(), String> {
+fn append_shifted(path: &Path, shifted: &[Shifted], eyes: u32) -> Result<(), ScanError> {
     let lines: Vec<String> = shifted
         .iter()
         .map(|s| {

@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaModule, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaModule, DriverError, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::CompileError;
+use snafu::{ResultExt, Snafu};
 
 use crate::eye_scan::jump_requirements;
 use crate::portal_scan::Candidate;
@@ -236,19 +238,32 @@ impl JobBatch {
     }
 }
 
+#[derive(Debug, Snafu)]
+#[snafu(module, context(suffix(false)), visibility(pub(crate)))]
+pub enum GpuError {
+    #[snafu(display("cannot initialize CUDA device 0"))]
+    Init { source: DriverError },
+    #[snafu(display("cannot compile the scan kernel"))]
+    Compile { source: CompileError },
+    #[snafu(display("cannot load the scan kernel"))]
+    Load { source: DriverError },
+    #[snafu(display("CUDA failed while {doing}"))]
+    Device {
+        doing: &'static str,
+        source: DriverError,
+    },
+}
+
 pub struct GpuScanner {
     ctx: Arc<CudaContext>,
     module: Arc<CudaModule>,
 }
 
 impl GpuScanner {
-    pub fn new() -> Result<Self, String> {
-        let ctx = CudaContext::new(0).map_err(|e| format!("Failed to initialize CUDA: {e}"))?;
-        let ptx = cudarc::nvrtc::compile_ptx(SCAN_KERNEL)
-            .map_err(|e| format!("Failed to compile CUDA kernel: {e}"))?;
-        let module = ctx
-            .load_module(ptx)
-            .map_err(|e| format!("Failed to load PTX module: {e}"))?;
+    pub fn new() -> Result<Self, GpuError> {
+        let ctx = CudaContext::new(0).context(gpu_error::Init)?;
+        let ptx = cudarc::nvrtc::compile_ptx(SCAN_KERNEL).context(gpu_error::Compile)?;
+        let module = ctx.load_module(ptx).context(gpu_error::Load)?;
         Ok(Self { ctx, module })
     }
 
@@ -257,7 +272,7 @@ impl GpuScanner {
     }
 
     /// Candidates for every layout in the batch (at most 65,536 hits per launch are kept).
-    pub fn scan(&self, batch: &JobBatch) -> Result<Vec<Candidate>, String> {
+    pub fn scan(&self, batch: &JobBatch) -> Result<Vec<Candidate>, GpuError> {
         let mut out = Vec::new();
         for start in (0..batch.len()).step_by(MAX_JOBS_PER_LAUNCH) {
             let end = (start + MAX_JOBS_PER_LAUNCH).min(batch.len());
@@ -272,7 +287,7 @@ impl GpuScanner {
         start: usize,
         end: usize,
         out: &mut Vec<Candidate>,
-    ) -> Result<(), String> {
+    ) -> Result<(), GpuError> {
         let stream = self.ctx.default_stream();
         let req_lo = batch.req_start[start] as usize;
         let req_hi = batch.req_start[end] as usize;
@@ -281,29 +296,40 @@ impl GpuScanner {
             .map(|s| s - req_lo as u32)
             .collect();
 
-        let d = |e: cudarc::driver::DriverError| format!("CUDA error: {e}");
-        let low48 = stream.clone_htod(&batch.low48[start..end]).map_err(d)?;
-        let req_start = stream.clone_htod(&starts).map_err(d)?;
+        let upload = gpu_error::Device {
+            doing: "uploading layouts",
+        };
+        let low48 = stream
+            .clone_htod(&batch.low48[start..end])
+            .context(upload)?;
+        let req_start = stream.clone_htod(&starts).context(upload)?;
         let block_x = stream
             .clone_htod(&batch.req_block_x[req_lo..req_hi])
-            .map_err(d)?;
+            .context(upload)?;
         let block_z = stream
             .clone_htod(&batch.req_block_z[req_lo..req_hi])
-            .map_err(d)?;
+            .context(upload)?;
         let mask = stream
             .clone_htod(&batch.req_mask[req_lo..req_hi])
-            .map_err(d)?;
+            .context(upload)?;
         let cols = stream
             .clone_htod(&batch.req_cols[req_lo * 256..req_hi * 256])
-            .map_err(d)?;
-        let mut hit_count = stream.alloc_zeros::<u32>(1).map_err(d)?;
-        let mut hit_job = stream.alloc_zeros::<u32>(MAX_HITS as usize).map_err(d)?;
-        let mut hit_high = stream.alloc_zeros::<u32>(MAX_HITS as usize).map_err(d)?;
+            .context(upload)?;
+        let alloc = gpu_error::Device {
+            doing: "allocating hit buffers",
+        };
+        let mut hit_count = stream.alloc_zeros::<u32>(1).context(alloc)?;
+        let mut hit_job = stream
+            .alloc_zeros::<u32>(MAX_HITS as usize)
+            .context(alloc)?;
+        let mut hit_high = stream
+            .alloc_zeros::<u32>(MAX_HITS as usize)
+            .context(alloc)?;
 
         let kernel = self
             .module
             .load_function("scan_kernel")
-            .map_err(|e| format!("Failed to load kernel: {e}"))?;
+            .context(gpu_error::Load)?;
         let config = LaunchConfig {
             grid_dim: (HIGH_VALUES / VALUES_PER_BLOCK, (end - start) as u32, 1),
             block_dim: (THREADS_PER_BLOCK, 1, 1),
@@ -325,15 +351,20 @@ impl GpuScanner {
                 .arg(&max_hits)
                 .arg(&per_block)
                 .launch(config)
-                .map_err(|e| format!("Failed to launch kernel: {e}"))?;
+                .context(gpu_error::Device {
+                    doing: "launching the scan kernel",
+                })?;
         }
 
-        let count = stream.clone_dtoh(&hit_count).map_err(d)?[0].min(MAX_HITS) as usize;
+        let download = gpu_error::Device {
+            doing: "downloading hits",
+        };
+        let count = stream.clone_dtoh(&hit_count).context(download)?[0].min(MAX_HITS) as usize;
         if count == 0 {
             return Ok(());
         }
-        let jobs = stream.clone_dtoh(&hit_job).map_err(d)?;
-        let highs = stream.clone_dtoh(&hit_high).map_err(d)?;
+        let jobs = stream.clone_dtoh(&hit_job).context(download)?;
+        let highs = stream.clone_dtoh(&hit_high).context(download)?;
         for i in 0..count {
             let meta = &batch.meta[start + jobs[i] as usize];
             let world_seed = ((u64::from(highs[i]) << 48) | meta.low48) as i64;

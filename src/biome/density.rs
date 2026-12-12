@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-use super::data::{DataError, WorldgenData, strip_namespace};
+use super::data::{DataError, WorldgenData, malformed, strip_namespace};
 
 /// The six climate roots of the overworld noise router.
 #[derive(Debug, Clone, Copy)]
@@ -98,10 +98,6 @@ pub struct Graph {
     /// Noise names without namespace, indexed by the nodes that sample them.
     pub noise_names: Vec<String>,
     pub roots: Roots,
-}
-
-fn malformed(why: impl Into<String>) -> DataError {
-    DataError::Malformed(why.into())
 }
 
 struct Compiler<'a> {

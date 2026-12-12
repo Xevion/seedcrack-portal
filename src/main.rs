@@ -2,12 +2,14 @@ mod cli;
 mod parse;
 mod scan_runner;
 
+use std::process::ExitCode;
+
 use clap::Parser;
 
 use crate::cli::{Args, Command};
 use crate::scan_runner::{ScanOptions, run_scan};
 
-fn main() {
+fn main() -> ExitCode {
     let args = Args::parse();
 
     let result = match args.command {
@@ -34,8 +36,11 @@ fn main() {
         }),
     };
 
-    if let Err(e) = result {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", snafu::Report::from_error(error));
+            ExitCode::FAILURE
+        }
     }
 }
