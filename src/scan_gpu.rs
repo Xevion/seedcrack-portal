@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaModule, DriverError, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaModule, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
+};
 use cudarc::nvrtc::CompileError;
 use snafu::{ResultExt, Snafu};
 
@@ -18,6 +20,9 @@ const VALUES_PER_BLOCK: u32 = 8192;
 const THREADS_PER_BLOCK: u32 = 512;
 const MAX_HITS: u32 = 1 << 16;
 const MAX_JOBS_PER_LAUNCH: usize = 65_535;
+/// Low-48-bit seeds per launch; each needs a 1 MiB `m`/`n` table on the device.
+const MAX_SEEDS_PER_LAUNCH: usize = 256;
+const SEED_THREADS: u32 = 256;
 
 const SCAN_KERNEL: &str = r#"
 typedef unsigned long long u64;
@@ -59,8 +64,25 @@ __device__ __forceinline__ long long worldgen_long(u64& s0, u64& s1) {
     return (long long)((u64)hi << 32) + lo;
 }
 
+// The decoration multipliers m and n of every world seed (high << 48) | low48, shared by
+// all strongholds of that low48: setDecorationSeed's two nextLongs, forced odd.
+extern "C" __global__ void seed_kernel(const u64* low48s, long long* seed_m, long long* seed_n)
+{
+    const u32 slot = blockIdx.y;
+    const u32 h = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long seed = (long long)(((u64)h << 48) | low48s[slot]);
+    u64 s0, s1;
+    seeded((u64)seed, s0, s1);
+    const u64 at = (u64)slot * 65536 + h;
+    seed_m[at] = worldgen_long(s0, s1) | 1LL;
+    seed_n[at] = worldgen_long(s0, s1) | 1LL;
+}
+
 extern "C" __global__ void scan_kernel(
     const u64* job_low48,
+    const u32* job_slot,
+    const long long* seed_m,
+    const long long* seed_n,
     const u32* job_req_start,
     const int* req_block_x,
     const int* req_block_z,
@@ -77,6 +99,7 @@ extern "C" __global__ void scan_kernel(
 
     const u32 job = blockIdx.y;
     const u64 low48 = job_low48[job];
+    const u64 slot_base = (u64)job_slot[job] * 65536;
     const u32 first_req = job_req_start[job];
     const u32 nreq = job_req_start[job + 1] - first_req;
 
@@ -98,10 +121,8 @@ extern "C" __global__ void scan_kernel(
     const u32 begin = blockIdx.x * values_per_block;
     for (u32 h = begin + threadIdx.x; h < begin + values_per_block; h += blockDim.x) {
         const long long seed = (long long)(((u64)h << 48) | low48);
-        u64 s0, s1;
-        seeded((u64)seed, s0, s1);
-        const long long m = worldgen_long(s0, s1) | 1LL;
-        const long long n = worldgen_long(s0, s1) | 1LL;
+        const long long m = seed_m[slot_base + h];
+        const long long n = seed_n[slot_base + h];
 
         bool ok = true;
         for (u32 r = 0; r < nreq && ok; r++) {
@@ -274,11 +295,55 @@ impl GpuScanner {
     /// Candidates for every layout in the batch; a launch whose hits overflow is rescanned in halves.
     pub fn scan(&self, batch: &JobBatch) -> Result<Vec<Candidate>, GpuError> {
         let mut out = Vec::new();
-        for start in (0..batch.len()).step_by(MAX_JOBS_PER_LAUNCH) {
-            let end = (start + MAX_JOBS_PER_LAUNCH).min(batch.len());
+        let mut start = 0;
+        while start < batch.len() {
+            let end = launch_end(&batch.low48, start);
             self.scan_range(batch, start, end, &mut out)?;
+            start = end;
         }
         Ok(out)
+    }
+
+    /// `m` and `n` of every world seed over `seeds`, indexed `slot * 65,536 + high`.
+    fn seed_tables(
+        &self,
+        stream: &Arc<CudaStream>,
+        seeds: &[u64],
+    ) -> Result<(CudaSlice<i64>, CudaSlice<i64>), GpuError> {
+        let device = |doing| gpu_error::Device { doing };
+        let seed_low48 = stream
+            .clone_htod(seeds)
+            .context(device("uploading seeds"))?;
+        let table_len = seeds.len() * HIGH_VALUES as usize;
+        let mut seed_m = stream
+            .alloc_zeros::<i64>(table_len)
+            .context(device("allocating seed tables"))?;
+        let mut seed_n = stream
+            .alloc_zeros::<i64>(table_len)
+            .context(device("allocating seed tables"))?;
+        let seed_kernel = self
+            .module
+            .load_function("seed_kernel")
+            .context(gpu_error::Load)?;
+        let seed_config = LaunchConfig {
+            grid_dim: (HIGH_VALUES / SEED_THREADS, seeds.len() as u32, 1),
+            block_dim: (SEED_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: the tables hold seeds.len() * 65,536 entries, one per (block.y, thread) pair
+        unsafe {
+            stream
+                .launch_builder(&seed_kernel)
+                .arg(&seed_low48)
+                .arg(&mut seed_m)
+                .arg(&mut seed_n)
+                .launch(seed_config)
+                .context(gpu_error::Device {
+                    doing: "launching the seed kernel",
+                })?;
+        }
+
+        Ok((seed_m, seed_n))
     }
 
     fn scan_range(
@@ -299,9 +364,11 @@ impl GpuScanner {
         let upload = gpu_error::Device {
             doing: "uploading layouts",
         };
+        let (seeds, slots) = seed_slots(&batch.low48[start..end]);
         let low48 = stream
             .clone_htod(&batch.low48[start..end])
             .context(upload)?;
+        let job_slot = stream.clone_htod(&slots).context(upload)?;
         let req_start = stream.clone_htod(&starts).context(upload)?;
         let block_x = stream
             .clone_htod(&batch.req_block_x[req_lo..req_hi])
@@ -325,6 +392,7 @@ impl GpuScanner {
         let mut hit_high = stream
             .alloc_zeros::<u32>(MAX_HITS as usize)
             .context(alloc)?;
+        let (seed_m, seed_n) = self.seed_tables(&stream, &seeds)?;
 
         let kernel = self
             .module
@@ -340,6 +408,9 @@ impl GpuScanner {
             stream
                 .launch_builder(&kernel)
                 .arg(&low48)
+                .arg(&job_slot)
+                .arg(&seed_m)
+                .arg(&seed_n)
                 .arg(&req_start)
                 .arg(&block_x)
                 .arg(&block_z)
@@ -387,6 +458,36 @@ impl GpuScanner {
     }
 }
 
+/// The end of the launch starting at job `start`, within both per-launch limits.
+fn launch_end(job_low48: &[u64], start: usize) -> usize {
+    let mut seeds = 0;
+    let limit = (start + MAX_JOBS_PER_LAUNCH).min(job_low48.len());
+    for end in start..limit {
+        if end == start || job_low48[end] != job_low48[end - 1] {
+            if seeds == MAX_SEEDS_PER_LAUNCH {
+                return end;
+            }
+            seeds += 1;
+        }
+    }
+    limit
+}
+
+/// Distinct low-48-bit seeds of consecutive jobs, and each job's index into them.
+fn seed_slots(job_low48: &[u64]) -> (Vec<u64>, Vec<u32>) {
+    let mut seeds: Vec<u64> = Vec::new();
+    let slots = job_low48
+        .iter()
+        .map(|&low48| {
+            if seeds.last() != Some(&low48) {
+                seeds.push(low48);
+            }
+            (seeds.len() - 1) as u32
+        })
+        .collect();
+    (seeds, slots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,6 +499,16 @@ mod tests {
         v.into_iter()
             .map(|c| (c.world_seed, c.stronghold_index))
             .collect()
+    }
+
+    #[test]
+    fn launches_split_at_the_seed_limit_and_keep_a_seed_whole() {
+        let jobs: Vec<u64> = (0..300u64).flat_map(|low48| [low48; 3]).collect();
+        assert!(launch_end(&jobs, 0) == MAX_SEEDS_PER_LAUNCH * 3);
+        assert!(launch_end(&jobs, MAX_SEEDS_PER_LAUNCH * 3) == jobs.len());
+        let (seeds, slots) = seed_slots(&jobs[3..9]);
+        assert!(seeds == vec![1, 2]);
+        assert!(slots == vec![0, 0, 0, 1, 1, 1]);
     }
 
     fn assert_gpu_matches_cpu(eyes: u32) -> usize {
