@@ -79,8 +79,8 @@ The scan assumes each stronghold sits at its ring position. Every candidate is t
 ## Testing
 
 ```bash
-cargo nextest run
-cargo test --lib scan_gpu -- --ignored   # GPU vs CPU, needs CUDA
+just test
+just test-gpu   # GPU vs CPU, needs CUDA
 ```
 
 What the tests pin down:

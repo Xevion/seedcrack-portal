@@ -1,3 +1,26 @@
+alias c := check
+alias t := test
+
+# Format, lint and test; the bar for a change
+gate: fmt-check check test
+
+# Clippy over every target, warnings as errors
+check:
+    cargo clippy -q --all-targets -- -D warnings
+
+fmt:
+    cargo fmt
+
+fmt-check:
+    cargo fmt --check
+
+test *args:
+    cargo nextest run {{args}}
+
+# GPU kernel against the CPU reference (needs CUDA)
+test-gpu:
+    cargo test -q --lib scan_gpu -- --ignored
+
 # Build release binary
 build:
     cargo build -q --release
