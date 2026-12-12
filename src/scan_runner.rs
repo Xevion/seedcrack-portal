@@ -250,9 +250,11 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
                 output: Some(output.to_owned()),
             };
             let json = serde_json::to_string(&ck).expect("checkpoint serializes");
-            fs::write(checkpoint_path, json).context(scan_error::WriteCheckpoint {
-                path: checkpoint_path,
-            })?;
+            write_atomic(checkpoint_path, json.as_bytes()).context(
+                scan_error::WriteCheckpoint {
+                    path: checkpoint_path,
+                },
+            )?;
 
             let checks = done_this_run * WORLD_SEEDS_PER_LOW48 * STRONGHOLDS_PER_WORLD;
             let rate = checks as f64 / started.elapsed().as_secs_f64();
@@ -318,6 +320,17 @@ fn candidate_line(c: &Candidate, eyes: u32) -> String {
         eyes,
         frames.join(";")
     )
+}
+
+/// Replaces `path` through a synced temp file, so a crash leaves the old or the new contents.
+fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    let mut file = fs::File::create(&temp)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    fs::rename(&temp, path)
 }
 
 fn append_lines(path: &Path, lines: &[String]) -> Result<(), ScanError> {
