@@ -8,6 +8,7 @@
 //! The Xoroshiro128 state update is linear over GF(2), so skipping `offset` draws is a
 //! 128x128 bit-matrix product instead of `offset` steps.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use crate::rng::upgrade_seed_to_128bit;
@@ -103,6 +104,16 @@ impl Jump {
         Self { cols }
     }
 
+    /// [`Jump::for_draws`], memoized: layouts reuse a small set of draw offsets.
+    pub fn cached(draws: u32) -> Cow<'static, Jump> {
+        static CACHE: OnceLock<Box<[OnceLock<Box<Jump>>]>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| (0..CACHED_DRAWS).map(|_| OnceLock::new()).collect());
+        match cache.get(draws as usize) {
+            Some(slot) => Cow::Borrowed(slot.get_or_init(|| Box::new(Self::for_draws(draws)))),
+            None => Cow::Owned(Self::for_draws(draws)),
+        }
+    }
+
     /// Image of each state bit, as `(low, high)` words ready for upload to a GPU.
     pub fn words(&self) -> impl Iterator<Item = u64> + '_ {
         self.cols
@@ -112,6 +123,8 @@ impl Jump {
 }
 
 const POWER_COUNT: u32 = 20;
+/// Draw offsets seen in practice stay under about 3,000.
+const CACHED_DRAWS: usize = 1 << 13;
 
 /// Transition matrices for 1, 2, 4, ... 2^19 draws.
 fn powers() -> &'static [JumpTable] {
@@ -162,7 +175,7 @@ pub struct JumpReq {
     pub block_x: i32,
     pub block_z: i32,
     pub eye_mask: u16,
-    pub jump: Jump,
+    pub jump: Cow<'static, Jump>,
 }
 
 /// The requirements that constrain a world seed, with their jump matrices.
@@ -173,7 +186,7 @@ pub fn jump_requirements(reqs: &[ChunkEyeReq]) -> Vec<JumpReq> {
             block_x: r.chunk_x * 16,
             block_z: r.chunk_z * 16,
             eye_mask: r.eye_mask,
-            jump: Jump::for_draws(r.draw_offset),
+            jump: Jump::cached(r.draw_offset),
         })
         .collect()
 }
