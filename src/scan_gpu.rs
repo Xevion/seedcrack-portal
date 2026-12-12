@@ -1,5 +1,10 @@
-//! CUDA backend for the portal scan: one block checks a slice of the 65,536 upper-bit values
-//! of one stronghold layout.
+//! CUDA backend for the portal scan: one block checks the 65,536 upper-bit values of one
+//! stronghold layout.
+//!
+//! The check runs in two stages. Stage 1 computes 30 bits of the first requirement's jumped
+//! state for every value, enough to bound its first eye roll, and keeps about 10% of them.
+//! Stage 2 runs the exact check on the survivors, which each warp first packs into a list so
+//! that its lanes all have work.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,7 +15,7 @@ use cudarc::driver::{
 use cudarc::nvrtc::CompileError;
 use snafu::{ResultExt, Snafu};
 
-use crate::eye_scan::jump_requirements;
+use crate::eye_scan::{Jump, jump_requirements};
 use crate::portal_scan::Candidate;
 use crate::stronghold::generate_stronghold_positions;
 use crate::stronghold_gen::{
@@ -20,23 +25,40 @@ use crate::stronghold_gen::{
 
 const MAX_REQS_PER_JOB: usize = 4;
 const HIGH_VALUES: u32 = 1 << 16;
-const VALUES_PER_BLOCK: u32 = 8192;
 const THREADS_PER_BLOCK: u32 = 512;
 const MAX_HITS: u32 = 1 << 16;
 const MAX_JOBS_PER_LAUNCH: usize = 65_535;
 /// Low-48-bit seeds per launch; each needs a 1 MiB `m`/`n` table on the device.
 const MAX_SEEDS_PER_LAUNCH: usize = 256;
 const SEED_THREADS: u32 = 256;
+/// The kernel multiplies a chunk coordinate as a 16-bit magnitude.
+const MAX_CHUNK_COORDINATE: u32 = 1 << 16;
+
+/// Shared memory in `u32` words: 26 filter tables of 32 entries, then a 64-entry `u16`
+/// survivor list per warp, then the jump tables.
+const FILTER_WORDS: u32 = 26 * 32;
+const TABLES_AT: u32 = FILTER_WORDS + (THREADS_PER_BLOCK / 32) * 32;
+const SHARED_BYTES: u32 = TABLES_AT * 4 + (MAX_REQS_PER_JOB * 32 * 16 * 2 * 8) as u32;
+
+// Every warp must be full and every lane must run the same number of stage 1 iterations
+const _: () =
+    assert!(THREADS_PER_BLOCK.is_multiple_of(32) && HIGH_VALUES.is_multiple_of(THREADS_PER_BLOCK));
 
 const SCAN_KERNEL: &str = r#"
 typedef unsigned long long u64;
 typedef unsigned int u32;
+typedef unsigned short u16;
 
 __device__ __forceinline__ u64 rotl(u64 x, int k) { return (x << k) | (x >> (64 - k)); }
 
-__device__ __forceinline__ u64 mix13(u64 z) {
+// Stafford mix13 without its last step, z ^ (z >> 31)
+__device__ __forceinline__ u64 mix13_open(u64 z) {
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+}
+
+__device__ __forceinline__ u64 mix13(u64 z) {
+    z = mix13_open(z);
     return z ^ (z >> 31);
 }
 
@@ -82,6 +104,70 @@ extern "C" __global__ void seed_kernel(const u64* low48s, long long* seed_m, lon
     seed_n[at] = worldgen_long(s0, s1) | 1LL;
 }
 
+// The stage 1 bits of one jump column: bits 37..46 of both state words and bits 54..63 of s0
+__device__ __forceinline__ u32 filter_bits(const u64* cols, int bit) {
+    const u64 c0 = cols[bit * 2];
+    const u64 c1 = cols[bit * 2 + 1];
+    return (u32)((c0 >> 37) & 0x3FFULL) | ((u32)((c1 >> 37) & 0x3FFULL) << 10)
+        | ((u32)(c0 >> 54) << 20);
+}
+
+// Low 64 bits of a * m for a < 65536; the mask lets each product compile to one 16-bit multiply
+__device__ __forceinline__ u64 mul16(u32 a, u64 m) {
+    a &= 0xFFFFu;
+    const u32 lo = (u32)m, hi = (u32)(m >> 32);
+    const u32 p0 = a * (lo & 0xFFFFu);
+    const u32 p1 = a * (lo >> 16);
+    const u32 p2 = a * (hi & 0xFFFFu);
+    const u32 p3 = a * (hi >> 16);
+    return (u64)p0 + ((u64)p1 << 16) + ((u64)p2 << 32) + ((u64)p3 << 48);
+}
+
+// Every requirement of one layout, checked exactly for the world seed with upper bits h
+__device__ __forceinline__ bool all_eyes(
+    u32 h, u64 low48, const long long* seed_m, const long long* seed_n, u64 slot_base,
+    u32 first_req, u32 nreq, const int* block_x, const int* block_z, const u32* masks,
+    const u64* tables)
+{
+    const long long seed = (long long)(((u64)h << 48) | low48);
+    const long long m = seed_m[slot_base + h];
+    const long long n = seed_n[slot_base + h];
+
+    for (u32 r = 0; r < nreq; r++) {
+        const long long decoration =
+            ((long long)block_x[first_req + r] * m + (long long)block_z[first_req + r] * n) ^ seed;
+        const long long feature = decoration + 19LL + 40000LL;
+        u64 a, b;
+        seeded((u64)feature, a, b);
+
+        const u64* table = tables + (u64)r * 32 * 32;
+        u64 v0 = 0, v1 = 0;
+        #pragma unroll
+        for (int nib = 0; nib < 16; nib++) {
+            const u32 idx = (u32)((a >> (nib * 4)) & 15ULL);
+            v0 ^= table[nib * 32 + idx];
+            v1 ^= table[nib * 32 + 16 + idx];
+        }
+        #pragma unroll
+        for (int nib = 0; nib < 16; nib++) {
+            const u32 idx = (u32)((b >> (nib * 4)) & 15ULL);
+            v0 ^= table[(16 + nib) * 32 + idx];
+            v1 ^= table[(16 + nib) * 32 + 16 + idx];
+        }
+        a = v0; b = v1;
+
+        const u32 mask = masks[first_req + r];
+        const int last = 31 - __clz(mask);
+        for (int l = 0; l <= last; l++) {
+            const u64 out = step(a, b);
+            if (((mask >> l) & 1u) && ((float)(out >> 40) * 5.9604645E-8f) <= 0.9f) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 extern "C" __global__ void scan_kernel(
     const u64* job_low48,
     const u32* job_slot,
@@ -91,26 +177,30 @@ extern "C" __global__ void scan_kernel(
     const int* req_block_x,
     const int* req_block_z,
     const u32* req_mask,
-    const u64* req_cols,
+    const u32* req_jump,
+    const u64* jump_cols,
     u32* hit_count,
     u32* hit_job,
     u32* hit_high,
-    u32 max_hits,
-    u32 values_per_block)
+    u32 max_hits)
 {
-    // [req][nibble 32][word 2][entry 16]: one word of a nibble's 16 entries spans the 32 banks
-    extern __shared__ u64 tables[];
+    // Filter tables [group 26][entry 32] u32, survivor lists [warp][64] u16, then jump tables
+    // [req][nibble 32][word 2][entry 16] u64. A table's entries each sit in their own banks.
+    extern __shared__ u32 shmem[];
+    u16* lists = (u16*)(shmem + FILTER_WORDS);
+    u64* tables = (u64*)(shmem + TABLES_AT);
 
-    const u32 job = blockIdx.y;
+    const u32 job = blockIdx.x;
     const u64 low48 = job_low48[job];
-    const u64 slot_base = (u64)job_slot[job] * 65536;
     const u32 first_req = job_req_start[job];
     const u32 nreq = job_req_start[job + 1] - first_req;
+    // Arrays are indexed from the kernel arguments: offset pointer copies slow the stage 1 loop
+    const u64 slot_base = (u64)job_slot[job] * 65536;
 
     for (u32 i = threadIdx.x; i < nreq * 32; i += blockDim.x) {
         const u32 r = i >> 5;
         const u32 nib = i & 31;
-        const u64* cols = req_cols + (u64)(first_req + r) * 256;
+        const u64* cols = jump_cols + (u64)req_jump[first_req + r] * 256;
         u64* table = tables + (u64)i * 32;
         table[0] = 0; table[16] = 0;
         for (int v = 1; v < 16; v++) {
@@ -120,55 +210,78 @@ extern "C" __global__ void scan_kernel(
             table[16 + v] = table[16 + prev] ^ cols[bit * 2 + 1];
         }
     }
-    __syncthreads();
-
-    const u32 begin = blockIdx.x * values_per_block;
-    for (u32 h = begin + threadIdx.x; h < begin + values_per_block; h += blockDim.x) {
-        const long long seed = (long long)(((u64)h << 48) | low48);
-        const long long m = seed_m[slot_base + h];
-        const long long n = seed_n[slot_base + h];
-
-        bool ok = true;
-        for (u32 r = 0; r < nreq && ok; r++) {
-            const long long decoration =
-                ((long long)req_block_x[first_req + r] * m + (long long)req_block_z[first_req + r] * n) ^ seed;
-            const long long feature = decoration + 19LL + 40000LL;
-            u64 a, b;
-            seeded((u64)feature, a, b);
-
-            const u64* table = tables + (u64)r * 32 * 32;
-            u64 v0 = 0, v1 = 0;
-            #pragma unroll
-            for (int nib = 0; nib < 16; nib++) {
-                const u32 idx = (u32)((a >> (nib * 4)) & 15ULL);
-                v0 ^= table[nib * 32 + idx];
-                v1 ^= table[nib * 32 + 16 + idx];
-            }
-            #pragma unroll
-            for (int nib = 0; nib < 16; nib++) {
-                const u32 idx = (u32)((b >> (nib * 4)) & 15ULL);
-                v0 ^= table[(16 + nib) * 32 + idx];
-                v1 ^= table[(16 + nib) * 32 + 16 + idx];
-            }
-            a = v0; b = v1;
-
-            const u32 mask = req_mask[first_req + r];
-            const int last = 31 - __clz(mask);
-            for (int l = 0; l <= last; l++) {
-                const u64 out = step(a, b);
-                if (((mask >> l) & 1u) && ((float)(out >> 40) * 5.9604645E-8f) <= 0.9f) {
-                    ok = false;
-                    break;
-                }
+    // Stage 1 tables of requirement 0: group g covers bits 5g..5g+4 of the state (s1 << 64) | s0
+    for (u32 i = threadIdx.x; i < FILTER_WORDS; i += blockDim.x) {
+        const u32 g = i >> 5;
+        const u64* cols = jump_cols + (u64)req_jump[first_req] * 256;
+        u32 entry = 0;
+        for (int k = 0; k < 5; k++) {
+            const int bit = g * 5 + k;
+            if (((i >> k) & 1u) && bit < 128) {
+                entry ^= filter_bits(cols, bit);
+                // The tables take mix13's open form: its last step also feeds bit j to bit j - 31
+                if ((bit & 63) >= 31) entry ^= filter_bits(cols, bit - 31);
             }
         }
+        shmem[i] = entry;
+    }
+    __syncthreads();
 
-        if (ok) {
-            const u32 idx = atomicAdd(hit_count, 1u);
-            if (idx < max_hits) {
-                hit_job[idx] = job;
-                hit_high[idx] = h;
+    const u32 lane = threadIdx.x & 31;
+    u16* list = lists + (threadIdx.x >> 5) * 64;
+    const int cx = req_block_x[first_req] >> 4;
+    const int cz = req_block_z[first_req] >> 4;
+    const u32 ax = (u32)(cx < 0 ? -cx : cx);
+    const u32 az = (u32)(cz < 0 ? -cz : cz);
+    // Survivors waiting in the list. Built from ballots only, so every lane holds the same value
+    u32 count = 0;
+    for (u32 h = threadIdx.x; h < 65536u; h += blockDim.x) {
+        const u64 seed = ((u64)h << 48) | low48;
+        u64 px = mul16(ax, (u64)seed_m[slot_base + h]);
+        u64 pz = mul16(az, (u64)seed_n[slot_base + h]);
+        if (cx < 0) px = 0ULL - px;
+        if (cz < 0) pz = 0ULL - pz;
+        const u64 feature = (((px + pz) << 4) ^ seed) + 19ULL + 40000ULL;
+        // mix13 is a bijection fixing 0 and its two inputs differ, so the state is never all zero
+        const u64 lo = feature ^ 0x6A09E667F3BCC909ULL;
+        const u64 a = mix13_open(lo);
+        const u64 b = mix13_open(lo + 0x9E3779B97F4A7C15ULL);
+
+        u32 acc = 0;
+        #pragma unroll
+        for (int g = 0; g < 12; g++)
+            acc ^= shmem[g * 32 + ((u32)(a >> (g * 5)) & 31u)];
+        acc ^= shmem[12 * 32 + ((u32)(a >> 60) | (((u32)b & 1u) << 4))];
+        #pragma unroll
+        for (int g = 0; g < 12; g++)
+            acc ^= shmem[(13 + g) * 32 + ((u32)(b >> (1 + g * 5)) & 31u)];
+        acc ^= shmem[25 * 32 + (u32)(b >> 61)];
+        // The first roll's top 10 bits are x plus up to 2 dropped carries; an eye needs 921
+        const u32 x = ((acc & 0x3FFu) + ((acc >> 10) & 0x3FFu) + (acc >> 20)) & 0x3FFu;
+        const bool pass = x >= 919u;
+
+        const u32 ballot = __ballot_sync(0xFFFFFFFFu, pass);
+        // At most 31 wait and 32 arrive, so the 64 slots hold them; each lane gets its own slot
+        if (pass) list[count + __popc(ballot & ((1u << lane) - 1u))] = (u16)h;
+        // Lanes read slots that other lanes of the warp wrote
+        __syncwarp();
+        count += __popc(ballot);
+        if (count >= 32) {
+            count -= 32;
+            const u32 survivor = list[count + lane];
+            if (all_eyes(survivor, low48, seed_m, seed_n, slot_base, first_req, nreq,
+                         req_block_x, req_block_z, req_mask, tables)) {
+                const u32 idx = atomicAdd(hit_count, 1u);
+                if (idx < max_hits) { hit_job[idx] = job; hit_high[idx] = survivor; }
             }
+        }
+    }
+    if (lane < count) {
+        const u32 survivor = list[lane];
+        if (all_eyes(survivor, low48, seed_m, seed_n, slot_base, first_req, nreq,
+                     req_block_x, req_block_z, req_mask, tables)) {
+            const u32 idx = atomicAdd(hit_count, 1u);
+            if (idx < max_hits) { hit_job[idx] = job; hit_high[idx] = survivor; }
         }
     }
 }
@@ -204,7 +317,7 @@ pub struct JobBatch {
     req_block_x: Vec<i32>,
     req_block_z: Vec<i32>,
     req_mask: Vec<u32>,
-    req_cols: Vec<u64>,
+    req_offset: Vec<u32>,
 }
 
 impl JobBatch {
@@ -238,10 +351,17 @@ impl JobBatch {
                 self.req_start.push(0);
             }
             for r in &jumps {
+                assert!(
+                    r.block_x.unsigned_abs() >> 4 < MAX_CHUNK_COORDINATE
+                        && r.block_z.unsigned_abs() >> 4 < MAX_CHUNK_COORDINATE,
+                    "portal chunk ({}, {}) is outside the kernel's 16-bit range",
+                    r.block_x >> 4,
+                    r.block_z >> 4
+                );
                 self.req_block_x.push(r.block_x);
                 self.req_block_z.push(r.block_z);
                 self.req_mask.push(u32::from(r.eye_mask));
-                self.req_cols.extend(r.jump.words());
+                self.req_offset.push(r.draw_offset);
             }
             self.req_start.push(self.req_mask.len() as u32);
             self.low48.push(low48);
@@ -269,7 +389,7 @@ impl JobBatch {
         self.req_block_x.extend(other.req_block_x);
         self.req_block_z.extend(other.req_block_z);
         self.req_mask.extend(other.req_mask);
-        self.req_cols.extend(other.req_cols);
+        self.req_offset.extend(other.req_offset);
         self.meta.extend(other.meta);
     }
 }
@@ -298,7 +418,10 @@ pub struct GpuScanner {
 impl GpuScanner {
     pub fn new() -> Result<Self, GpuError> {
         let ctx = CudaContext::new(0).context(gpu_error::Init)?;
-        let ptx = cudarc::nvrtc::compile_ptx(SCAN_KERNEL).context(gpu_error::Compile)?;
+        let source = format!(
+            "#define FILTER_WORDS {FILTER_WORDS}\n#define TABLES_AT {TABLES_AT}\n{SCAN_KERNEL}"
+        );
+        let ptx = cudarc::nvrtc::compile_ptx(source).context(gpu_error::Compile)?;
         let module = ctx.load_module(ptx).context(gpu_error::Load)?;
         Ok(Self { ctx, module })
     }
@@ -394,9 +517,13 @@ impl GpuScanner {
         let mask = stream
             .clone_htod(&batch.req_mask[req_lo..req_hi])
             .context(upload)?;
-        let cols = stream
-            .clone_htod(&batch.req_cols[req_lo * 256..req_hi * 256])
-            .context(upload)?;
+        let (offsets, jump_index) = jump_slots(&batch.req_offset[req_lo..req_hi]);
+        let jump_words: Vec<u64> = offsets
+            .iter()
+            .flat_map(|&draws| Jump::cached(draws).words().collect::<Vec<_>>())
+            .collect();
+        let req_jump = stream.clone_htod(&jump_index).context(upload)?;
+        let jump_cols = stream.clone_htod(&jump_words).context(upload)?;
         let alloc = gpu_error::Device {
             doing: "allocating hit buffers",
         };
@@ -414,11 +541,11 @@ impl GpuScanner {
             .load_function("scan_kernel")
             .context(gpu_error::Load)?;
         let config = LaunchConfig {
-            grid_dim: (HIGH_VALUES / VALUES_PER_BLOCK, (end - start) as u32, 1),
+            grid_dim: ((end - start) as u32, 1, 1),
             block_dim: (THREADS_PER_BLOCK, 1, 1),
-            shared_mem_bytes: (MAX_REQS_PER_JOB * 32 * 16 * 2 * 8) as u32,
+            shared_mem_bytes: SHARED_BYTES,
         };
-        let (max_hits, per_block) = (MAX_HITS, VALUES_PER_BLOCK);
+        let max_hits = MAX_HITS;
         unsafe {
             stream
                 .launch_builder(&kernel)
@@ -430,12 +557,12 @@ impl GpuScanner {
                 .arg(&block_x)
                 .arg(&block_z)
                 .arg(&mask)
-                .arg(&cols)
+                .arg(&req_jump)
+                .arg(&jump_cols)
                 .arg(&mut hit_count)
                 .arg(&mut hit_job)
                 .arg(&mut hit_high)
                 .arg(&max_hits)
-                .arg(&per_block)
                 .launch(config)
                 .context(gpu_error::Device {
                     doing: "launching the scan kernel",
@@ -502,6 +629,25 @@ fn launch_end(job_low48: &[u64], start: usize) -> usize {
     limit
 }
 
+/// Distinct draw offsets of a launch's requirements, and each requirement's index into them.
+///
+/// A launch of 32,768 layouts holds about 50,000 requirements but only about 1,400 distinct
+/// offsets, so each jump matrix is uploaded once and requirements refer to it by index.
+fn jump_slots(req_offset: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut offsets = Vec::new();
+    let mut seen = HashMap::new();
+    let slots = req_offset
+        .iter()
+        .map(|&draws| {
+            *seen.entry(draws).or_insert_with(|| {
+                offsets.push(draws);
+                (offsets.len() - 1) as u32
+            })
+        })
+        .collect();
+    (offsets, slots)
+}
+
 /// Distinct low-48-bit seeds of consecutive jobs, and each job's index into them.
 fn seed_slots(job_low48: &[u64]) -> (Vec<u64>, Vec<u32>) {
     let mut seeds: Vec<u64> = Vec::new();
@@ -538,6 +684,13 @@ mod tests {
         let (seeds, slots) = seed_slots(&jobs[3..9]);
         assert!(seeds == vec![1, 2]);
         assert!(slots == vec![0, 0, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_launch_uploads_each_draw_offset_once() {
+        let (offsets, slots) = jump_slots(&[760, 802, 760, 1500, 802]);
+        assert!(offsets == vec![760, 802, 1500]);
+        assert!(slots == vec![0, 1, 0, 2, 1]);
     }
 
     fn assert_gpu_matches_cpu(eyes: u32) -> usize {

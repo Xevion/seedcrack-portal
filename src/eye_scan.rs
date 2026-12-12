@@ -175,25 +175,36 @@ impl JumpTable {
     }
 }
 
-/// One chunk's eye requirement in the form a GPU kernel consumes.
+/// One chunk's eye requirement, moved forward to its first required eye roll.
 pub struct JumpReq {
     pub block_x: i32,
     pub block_z: i32,
+    /// Draws consumed in the chunk's stream before the first required eye roll.
+    pub draw_offset: u32,
+    /// Bit `l` requires an eye from draw `draw_offset + l`; bit 0 is always set.
     pub eye_mask: u16,
-    pub jump: Cow<'static, Jump>,
 }
 
-/// The requirements that constrain a world seed, with their jump matrices.
+/// The requirements that constrain a world seed, the one with the most eyes first.
+///
+/// A scan rejects on the first requirement far more often when it holds more eyes, and a
+/// requirement that starts at its first eye lets a filter test that roll without stepping.
 pub fn jump_requirements(reqs: &[ChunkEyeReq]) -> Vec<JumpReq> {
-    reqs.iter()
+    let mut out: Vec<JumpReq> = reqs
+        .iter()
         .filter(|r| r.eye_mask != 0)
-        .map(|r| JumpReq {
-            block_x: r.chunk_x * 16,
-            block_z: r.chunk_z * 16,
-            eye_mask: r.eye_mask,
-            jump: Jump::cached(r.draw_offset),
+        .map(|r| {
+            let skipped = r.eye_mask.trailing_zeros();
+            JumpReq {
+                block_x: r.chunk_x * 16,
+                block_z: r.chunk_z * 16,
+                draw_offset: r.draw_offset + skipped,
+                eye_mask: r.eye_mask >> skipped,
+            }
         })
-        .collect()
+        .collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.eye_mask.count_ones()));
+    out
 }
 
 /// Eye requirements of one portal with their skip-ahead tables precomputed.
@@ -206,7 +217,10 @@ impl PortalCheck {
     pub fn new(reqs: &[ChunkEyeReq]) -> Self {
         let chunks = jump_requirements(reqs)
             .into_iter()
-            .map(|r| (r.block_x, r.block_z, r.eye_mask, JumpTable::new(&r.jump)))
+            .map(|r| {
+                let table = JumpTable::new(&Jump::cached(r.draw_offset));
+                (r.block_x, r.block_z, r.eye_mask, table)
+            })
             .collect();
         Self { chunks }
     }
@@ -294,22 +308,49 @@ mod tests {
     #[test]
     fn matches_reference_worldgen_random() {
         let (cx, cz, offset) = (7, -3, 41u32);
-        let check = PortalCheck::new(&[ChunkEyeReq {
-            chunk_x: cx,
-            chunk_z: cz,
-            draw_offset: offset,
-            eye_mask: 0b11,
-        }]);
-        for seed in (0..4000i64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64)) {
-            let mut rng = WorldgenRandom::new(0);
-            let dec = rng.set_decoration_seed(seed, cx * 16, cz * 16);
-            rng.set_feature_seed(dec, 19, 4);
-            for _ in 0..offset {
-                rng.next_float();
+        // The second mask starts past the offset, so its requirement is moved to its first eye
+        for mask in [0b11u16, 0b1010_0100] {
+            let check = PortalCheck::new(&[ChunkEyeReq {
+                chunk_x: cx,
+                chunk_z: cz,
+                draw_offset: offset,
+                eye_mask: mask,
+            }]);
+            for seed in (0..4000i64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64)) {
+                let mut rng = WorldgenRandom::new(0);
+                let dec = rng.set_decoration_seed(seed, cx * 16, cz * 16);
+                rng.set_feature_seed(dec, 19, 4);
+                for _ in 0..offset {
+                    rng.next_float();
+                }
+                let rolls: [bool; 8] = std::array::from_fn(|_| rng.next_float() > 0.9);
+                let expected = (0..8).all(|l| mask >> l & 1 == 0 || rolls[l]);
+                assert!(
+                    check.all_eyes(seed) == expected,
+                    "seed={seed} mask={mask:#b}"
+                );
             }
-            let expected = rng.next_float() > 0.9 && rng.next_float() > 0.9;
-            assert!(check.all_eyes(seed) == expected, "seed={seed}");
         }
+    }
+
+    #[test]
+    fn requirements_start_at_their_first_eye_with_the_most_eyes_first() {
+        let req = |chunk_x, draw_offset, eye_mask| ChunkEyeReq {
+            chunk_x,
+            chunk_z: 2,
+            draw_offset,
+            eye_mask,
+        };
+        let reqs = jump_requirements(&[
+            req(1, 760, 0b0000_0000_1000),
+            req(3, 900, 0),
+            req(2, 800, 0b1111_1111_0100),
+        ]);
+        let got: Vec<_> = reqs
+            .iter()
+            .map(|r| (r.block_x, r.draw_offset, r.eye_mask))
+            .collect();
+        assert!(got == vec![(32, 802, 0b11_1111_1101), (16, 763, 1)]);
     }
 
     #[test]
