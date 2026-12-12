@@ -12,8 +12,8 @@ use crate::stronghold_gen::{generate_stronghold, portal_eye_requirements, portal
 
 const MAX_REQS_PER_JOB: usize = 4;
 const HIGH_VALUES: u32 = 1 << 16;
-const VALUES_PER_BLOCK: u32 = 4096;
-const THREADS_PER_BLOCK: u32 = 256;
+const VALUES_PER_BLOCK: u32 = 8192;
+const THREADS_PER_BLOCK: u32 = 512;
 const MAX_HITS: u32 = 1 << 16;
 const MAX_JOBS_PER_LAUNCH: usize = 65_535;
 
@@ -70,7 +70,8 @@ extern "C" __global__ void scan_kernel(
     u32 max_hits,
     u32 values_per_block)
 {
-    extern __shared__ u64 tables[];  // [req][nibble 32][entry 16][word 2]
+    // [req][nibble 32][word 2][entry 16]: one word of a nibble's 16 entries spans the 32 banks
+    extern __shared__ u64 tables[];
 
     const u32 job = blockIdx.y;
     const u64 low48 = job_low48[job];
@@ -82,12 +83,12 @@ extern "C" __global__ void scan_kernel(
         const u32 nib = i & 31;
         const u64* cols = req_cols + (u64)(first_req + r) * 256;
         u64* table = tables + (u64)i * 32;
-        table[0] = 0; table[1] = 0;
+        table[0] = 0; table[16] = 0;
         for (int v = 1; v < 16; v++) {
             const int prev = v & (v - 1);
             const int bit = nib * 4 + (__ffs(v) - 1);
-            table[v * 2] = table[prev * 2] ^ cols[bit * 2];
-            table[v * 2 + 1] = table[prev * 2 + 1] ^ cols[bit * 2 + 1];
+            table[v] = table[prev] ^ cols[bit * 2];
+            table[16 + v] = table[16 + prev] ^ cols[bit * 2 + 1];
         }
     }
     __syncthreads();
@@ -113,14 +114,14 @@ extern "C" __global__ void scan_kernel(
             #pragma unroll
             for (int nib = 0; nib < 16; nib++) {
                 const u32 idx = (u32)((a >> (nib * 4)) & 15ULL);
-                v0 ^= table[(nib * 16 + idx) * 2];
-                v1 ^= table[(nib * 16 + idx) * 2 + 1];
+                v0 ^= table[nib * 32 + idx];
+                v1 ^= table[nib * 32 + 16 + idx];
             }
             #pragma unroll
             for (int nib = 0; nib < 16; nib++) {
                 const u32 idx = (u32)((b >> (nib * 4)) & 15ULL);
-                v0 ^= table[((16 + nib) * 16 + idx) * 2];
-                v1 ^= table[((16 + nib) * 16 + idx) * 2 + 1];
+                v0 ^= table[(16 + nib) * 32 + idx];
+                v1 ^= table[(16 + nib) * 32 + 16 + idx];
             }
             a = v0; b = v1;
 
