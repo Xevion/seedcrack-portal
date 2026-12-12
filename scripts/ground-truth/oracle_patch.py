@@ -64,6 +64,7 @@ PATCHES = {
 """,
             """			BlockState blockState2 = chunkAccess.setBlockState(blockPos, blockState, i);
 			oracle.Hooks.regionSet(this, blockPos, blockState2, blockState, this.currentlyGenerating);
+				oracle.FeatureHooks.regionSet(this, blockPos, blockState2, blockState, this.currentlyGenerating);
 """,
         ),
     ],
@@ -192,10 +193,35 @@ PATCHES = {
             """									.forEach(structureStart -> structureStart.placeInChunk(worldGenLevel, structureManager, this, worldgenRandom, getWritableArea(chunkAccess), chunkPos));
 """,
             """									.forEach(structureStart -> {
+										oracle.FeatureHooks.structureContext(oracleStep, oracleIndex);
 										Object oracleMine = oracle.MineshaftHooks.begin(structureStart, worldGenLevel, chunkAccess, worldgenRandom, oracleIndex, oracleStep, chunkPos);
 										structureStart.placeInChunk(worldGenLevel, structureManager, this, worldgenRandom, getWritableArea(chunkAccess), chunkPos);
 										oracle.MineshaftHooks.end(oracleMine);
 									});
+""",
+        ),
+        (
+            """		if (!SharedConstants.debugVoidTerrain(chunkPos)) {
+""",
+            """		if (!SharedConstants.debugVoidTerrain(chunkPos)) {
+			oracle.FeatureHooks.decorateBegin(worldGenLevel, chunkAccess);
+""",
+        ),
+        (
+            """								placedFeature.placeWithBiomeCheck(worldGenLevel, this, worldgenRandom, blockPos);
+""",
+            """								oracle.FeatureHooks.featureBegin(worldGenLevel, chunkPos, k, p, placedFeature);
+								boolean oraclePlaced = placedFeature.placeWithBiomeCheck(worldGenLevel, this, worldgenRandom, blockPos);
+								oracle.FeatureHooks.featureEnd(worldGenLevel, oraclePlaced);
+""",
+        ),
+        (
+            """				worldGenLevel.setCurrentlyGenerating(null);
+				if (SharedConstants.DEBUG_FEATURE_COUNT) {
+""",
+            """				worldGenLevel.setCurrentlyGenerating(null);
+				oracle.FeatureHooks.decorateEnd(worldGenLevel, chunkAccess);
+				if (SharedConstants.DEBUG_FEATURE_COUNT) {
 """,
         ),
     ],

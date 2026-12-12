@@ -69,6 +69,7 @@ import net.minecraft.world.level.levelgen.structure.structures.StrongholdPieces;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.PrimaryLevelData;
 import net.minecraft.world.level.storage.ServerLevelData;
+import oracle.FeatureHooks;
 import oracle.Hooks;
 import oracle.MineshaftHooks;
 
@@ -173,6 +174,8 @@ public class StrongholdDrawOracle {
         boolean carveDetail = false;
         boolean fullMasks = false;
         boolean noiseDetail = false;
+        String featureOut = null;
+        String featureIndexOut = null;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--out" -> out = args[++i];
@@ -191,6 +194,16 @@ public class StrongholdDrawOracle {
                 case "--carve-only" -> carveOnly = true;
                 case "--full-masks" -> fullMasks = true;
                 case "--noise-detail" -> noiseDetail = true;
+                case "--census" -> FeatureHooks.census = true;
+                case "--air-cells" -> Hooks.maxCells = Integer.MAX_VALUE;
+                case "--feature-out" -> featureOut = args[++i];
+                case "--dump-feature-index" -> featureIndexOut = args[++i];
+                case "--feature-all" -> FeatureHooks.detailAll = true;
+                case "--feature-structs" -> FeatureHooks.structOnly = true;
+                case "--feature-snap" -> FeatureHooks.snapRadius = Integer.parseInt(args[++i]);
+                case "--feature-only" -> FeatureHooks.only = new java.util.HashSet<>(java.util.Arrays.asList(args[++i].split(",")));
+                case "--feature-keep" -> FeatureHooks.keepEvery = Integer.parseInt(args[++i]);
+                case "--feature-margin" -> FeatureHooks.margin = Integer.parseInt(args[++i]);
                 case "--mineshaft-out" -> mineshaftOut = args[++i];
                 case "--mineshaft-detail" -> mineshaftDetail = true;
                 case "--mineshaft-survey" -> surveyStarts = Integer.parseInt(args[++i]);
@@ -206,9 +219,18 @@ public class StrongholdDrawOracle {
         Hooks.carveDetail = carveDetail;
         Hooks.fullMasks = fullMasks;
         Hooks.noiseDetail = noiseDetail;
+        if (featureOut != null) {
+            FeatureHooks.detail = true;
+            FeatureHooks.out = new PrintWriter(Files.newBufferedWriter(Paths.get(featureOut)));
+        }
         Path run = Paths.get("").toAbsolutePath();
         StrongholdDrawOracle oracle = boot(run, order, radius, timeout);
         long deadline = System.nanoTime() + (long) (minutes * 60e9);
+        if (featureIndexOut != null) {
+            dumpFeatureIndex(oracle.server, featureIndexOut);
+            oracle.server.halt(true);
+            return;
+        }
         if (mineshaftOut != null) {
             MineshaftHooks.out = new PrintWriter(Files.newBufferedWriter(Paths.get(mineshaftOut)));
             MineshaftHooks.portalMode = mineshaftDetail;
@@ -327,6 +349,42 @@ public class StrongholdDrawOracle {
         oracle.server.halt(true);
     }
 
+    /** Writes the game's per-step placed feature order (the index that seeds each feature's random). */
+    private static void dumpFeatureIndex(DedicatedServer server, String file) throws Exception {
+        var gen = server.overworld().getChunkSource().getGenerator();
+        var field = net.minecraft.world.level.chunk.ChunkGenerator.class.getDeclaredField("featuresPerStep");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var supplier = (java.util.function.Supplier<List<net.minecraft.world.level.biome.FeatureSorter.StepFeatureData>>) field.get(gen);
+        var registry = server.registryAccess().lookupOrThrow(Registries.PLACED_FEATURE);
+        JsonArray steps = new JsonArray();
+        for (var step : supplier.get()) {
+            JsonArray names = new JsonArray();
+            for (var f : step.features()) {
+                names.add(registry.getResourceKey(f).map(k -> k.identifier().toString()).orElse("?"));
+            }
+            steps.add(names);
+        }
+        Files.writeString(Paths.get(file), GSON.toJson(steps));
+
+        // Every state of the blocks the feature ports write, with the flags the ports read.
+        JsonArray states = new JsonArray();
+        for (String name : new String[] {
+            "air", "cave_air", "void_air", "stone", "deepslate", "cobblestone", "mossy_cobblestone", "chest", "spawner",
+            "lava", "water", "calcite", "smooth_basalt", "budding_amethyst", "amethyst_block", "small_amethyst_bud",
+            "medium_amethyst_bud", "large_amethyst_bud", "amethyst_cluster", "bedrock"
+        }) {
+            var block = BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.withDefaultNamespace(name));
+            for (var state : block.getStateDefinition().getPossibleStates()) {
+                JsonArray e = new JsonArray();
+                e.add(state.toString());
+                e.add(FeatureHooks.flagsOf(state));
+                states.add(e);
+            }
+        }
+        Files.writeString(Paths.get(file + ".blocks.json"), GSON.toJson(states));
+    }
+
     private static void emit(PrintWriter w, List<JsonObject> res) {
         for (JsonObject o : res) {
             w.println(GSON.toJson(o));
@@ -434,6 +492,7 @@ public class StrongholdDrawOracle {
         try {
             SeededLevel lvl = created.get();
             Hooks.reset(lvl, seed);
+            FeatureHooks.reset();
             results = selector != null ? measure(lvl, seed, selector) : MineshaftHooks.jigsaw ? jigsawSurveyMeasure(lvl, seed) : surveyMeasure(lvl, seed);
         } finally {
             done.set(true);
@@ -735,6 +794,20 @@ public class StrongholdDrawOracle {
                 }
                 chain = CompletableFuture.allOf(nbrs.toArray(new CompletableFuture[0]));
             }
+            if (order == Order.ISO && FeatureHooks.snapRadius > 1) {
+                List<CompletableFuture<ChunkAccess>> snapRing = new ArrayList<>();
+                for (long[] pc : portalChunks) {
+                    for (int x = (int) pc[0] - FeatureHooks.snapRadius; x <= (int) pc[0] + FeatureHooks.snapRadius; x++) {
+                        for (int z = (int) pc[1] - FeatureHooks.snapRadius; z <= (int) pc[1] + FeatureHooks.snapRadius; z++) {
+                            snapRing.add(chunk(lvl, x, z, ChunkStatus.CARVERS).thenApply(ca -> {
+                                FeatureHooks.pin(ca);
+                                return ca;
+                            }));
+                        }
+                    }
+                }
+                chain = chain.thenCompose(v -> CompletableFuture.allOf(snapRing.toArray(new CompletableFuture[0])));
+            }
             for (long[] pc : portalChunks) {
                 chain = chain.thenCompose(v -> chunk(lvl, (int) pc[0], (int) pc[1], target)).<Void>thenApply(c2 -> {
                     Hooks.captureMask(c2);
@@ -772,6 +845,10 @@ public class StrongholdDrawOracle {
             }
             if (w != null && Hooks.noiseDetail) {
                 cj.add("noise", w.noiseJson());
+            }
+            if (FeatureHooks.census) {
+                cj.add("census", FeatureHooks.censusOf(cp));
+                cj.add("deco", FeatureHooks.decorationOf(cp));
             }
             chunks.add(cj);
         }

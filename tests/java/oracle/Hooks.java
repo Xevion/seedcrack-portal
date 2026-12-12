@@ -49,7 +49,8 @@ public final class Hooks {
 
     /** Draw counts above this are treated as "state never reached" (a bug, reported as -1). */
     private static final int STEP_CAP = 2_000_000;
-    private static final int MAX_CELLS_PER_PIECE = 200;
+    /** Cells listed per piece in the stronghold records. */
+    public static volatile int maxCells = 200;
 
     /** The one level being observed; writes and decorations elsewhere are ignored. */
     public static volatile ServerLevel level;
@@ -371,6 +372,7 @@ public final class Hooks {
         if (st == null) {
             return null;
         }
+        FeatureHooks.strongholdBegin(cp);
         Ctx c = new Ctx();
         c.rnd = wr;
         c.entry = st;
@@ -438,7 +440,7 @@ public final class Hooks {
                     airEdge++;
                     String cause = c.watch == null ? "unwatched" : c.watch.causeAt(x, y, z);
                     byCause.addProperty(cause, byCause.has(cause) ? byCause.get(cause).getAsInt() + 1 : 1);
-                    if (cells.size() < MAX_CELLS_PER_PIECE) {
+                    if (cells.size() < maxCells) {
                         JsonObject cell = new JsonObject();
                         cell.addProperty("x", x);
                         cell.addProperty("y", y);

@@ -36,6 +36,7 @@ build() {
         $(find "$work/psrc" -name '*.java') \
         "$root/tests/java/oracle/Hooks.java" \
         "$root/tests/java/oracle/MineshaftHooks.java" \
+        "$root/tests/java/oracle/FeatureHooks.java" \
         "$root/tests/java/StrongholdDrawOracle.java"
 }
 
