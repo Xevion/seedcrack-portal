@@ -112,6 +112,7 @@ public final class FeatureHooks {
         if (!s.getFluidState().isEmpty()) f |= 1L << 46;
         if (s.is(Blocks.AIR)) f |= 1L << 47;
         if (net.minecraft.world.level.block.BuddingAmethystBlock.canClusterGrowAtState(s)) f |= 1L << 48;
+        if (s.is(Blocks.DRIPSTONE_BLOCK)) f |= 1L << 49;
         return f;
     }
 

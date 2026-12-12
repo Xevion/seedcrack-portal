@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use super::data::FeatureData;
 use super::geode::GeodeConfig;
 use super::lake::LakeConfig;
+use super::large_dripstone::LargeDripstoneConfig;
 use super::monster_room;
 use super::placement::{self, Heightmap, Modifier, PlacementEnv};
 use super::random::FeatureRandom;
@@ -19,6 +20,7 @@ use crate::structures::zoom::Biomes;
 pub enum Kind {
     Geode(Box<GeodeConfig>),
     Lake(Box<LakeConfig>),
+    LargeDripstone(Box<LargeDripstoneConfig>),
     MonsterRoom,
     /// Not ported: its configured feature type, or the modifier that is not understood.
     Unsupported(String),
@@ -49,6 +51,10 @@ pub struct Decorator {
 
 /// What a chunk's structures write before the features of each step run.
 pub trait StructureHook<T: FeatureTerrain> {
+    /// Called before each run over a fresh region, so state a structure keeps between the chunks
+    /// of one run starts over.
+    fn reset(&mut self) {}
+
     fn before_step(&mut self, chunk: ChunkPos, step: usize, region: &mut Region<'_, T>);
 
     /// Boxes (`[min, max]`, inclusive) whose cells the chunk's structures may rewrite without
@@ -217,6 +223,7 @@ impl Decorator {
             |region: &mut Region<'_, T>, random: &mut FeatureRandom, pos: [i32; 3]| match &kind {
                 Kind::Geode(config) => config.place(region, random, pos, world_seed),
                 Kind::Lake(config) => config.place(region, random, pos),
+                Kind::LargeDripstone(config) => config.place(region, random, pos),
                 Kind::MonsterRoom => monster_room::place(region, random, pos),
                 Kind::Unsupported(_) => false,
             };
@@ -262,6 +269,8 @@ fn parse_placed(data: &FeatureData, name: &str) -> Option<Placed> {
     {
         "geode" => GeodeConfig::parse(&configured["config"]).map(|c| Kind::Geode(Box::new(c))),
         "lake" => LakeConfig::parse(&configured["config"]).map(|c| Kind::Lake(Box::new(c))),
+        "large_dripstone" => LargeDripstoneConfig::parse(&configured["config"])
+            .map(|c| Kind::LargeDripstone(Box::new(c))),
         "monster_room" => Some(Kind::MonsterRoom),
         _ => None,
     };

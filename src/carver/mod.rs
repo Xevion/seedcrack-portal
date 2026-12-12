@@ -101,6 +101,7 @@ pub struct Carvers {
     world_seed: i64,
     fluids: WorldFluids,
     bedrock: PositionalFactory,
+    deepslate: PositionalFactory,
 }
 
 impl Carvers {
@@ -111,12 +112,21 @@ impl Carvers {
         let bedrock = root
             .from_hash_of(&config.bedrock_floor.random_name)
             .fork_positional();
+        let deepslate = root
+            .from_hash_of(&config.deepslate_band.random_name)
+            .fork_positional();
         Ok(Self {
             config,
             world_seed,
             fluids,
             bedrock,
+            deepslate,
         })
+    }
+
+    /// Whether the surface rule turns this stone cell into deepslate.
+    pub fn is_deepslate(&self, x: i32, y: i32, z: i32) -> bool {
+        bedrock_at(&self.deepslate, &self.config.deepslate_band, x, y, z)
     }
 
     pub fn config(&self) -> &'static CarverConfig {

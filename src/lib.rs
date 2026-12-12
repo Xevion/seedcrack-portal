@@ -7,6 +7,7 @@
 
 pub mod biome;
 pub mod carver;
+pub mod certify;
 pub mod eye_scan;
 pub mod features;
 pub mod portal_scan;

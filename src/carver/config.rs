@@ -209,9 +209,11 @@ pub struct CarverConfig {
     pub sea_level: i32,
     /// The surface rule's bedrock floor, which decides which bottom cells carvers cannot replace.
     pub bedrock_floor: BedrockFloor,
+    /// The surface rule's last entry: stone below this gradient becomes deepslate.
+    pub deepslate_band: BedrockFloor,
 }
 
-/// `SurfaceRules.VerticalGradientConditionSource` of the bedrock floor rule.
+/// `SurfaceRules.VerticalGradientConditionSource` of a bedrock or deepslate rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BedrockFloor {
     pub random_name: String,
@@ -279,6 +281,7 @@ impl CarverConfig {
             return Err(malformed("the overworld has no water aquifers"));
         }
         let bedrock_floor = parse_bedrock_floor(&settings["surface_rule"], min_gen_y, gen_depth)?;
+        let deepslate_band = parse_deepslate_band(&settings["surface_rule"], min_gen_y, gen_depth)?;
 
         // Every overworld biome must run the same carver list, so the per-chunk biome lookup
         // that picks a list in the game cannot change the result.
@@ -340,6 +343,7 @@ impl CarverConfig {
             gen_depth,
             sea_level,
             bedrock_floor,
+            deepslate_band,
         })
     }
 }
@@ -367,6 +371,38 @@ fn parse_bedrock_floor(
         random_name: condition["random_name"]
             .as_str()
             .ok_or_else(|| malformed("bedrock floor random_name"))?
+            .to_owned(),
+        true_at_and_below: anchor("true_at_and_below")?,
+        false_at_and_above: anchor("false_at_and_above")?,
+    })
+}
+
+/// The surface rule's last entry must turn stone into deepslate below a vertical gradient.
+fn parse_deepslate_band(
+    rule: &Value,
+    min_gen_y: i32,
+    gen_depth: i32,
+) -> Result<BedrockFloor, DataError> {
+    let last = rule["sequence"]
+        .as_array()
+        .and_then(|entries| entries.last())
+        .ok_or_else(|| malformed("surface rule has no entries"))?;
+    let condition = &last["if_true"];
+    let is_deepslate = last["then_run"]["result_state"]["Name"].as_str()
+        == Some("minecraft:deepslate")
+        && condition["type"].as_str().map(strip_namespace) == Some("vertical_gradient");
+    if !is_deepslate {
+        return Err(malformed(
+            "surface rule does not end with the deepslate gradient",
+        ));
+    }
+    let anchor = |field: &str| -> Result<i32, DataError> {
+        Ok(Anchor::parse(&condition[field])?.resolve(min_gen_y, gen_depth))
+    };
+    Ok(BedrockFloor {
+        random_name: condition["random_name"]
+            .as_str()
+            .ok_or_else(|| malformed("deepslate random_name"))?
             .to_owned(),
         true_at_and_below: anchor("true_at_and_below")?,
         false_at_and_above: anchor("false_at_and_above")?,

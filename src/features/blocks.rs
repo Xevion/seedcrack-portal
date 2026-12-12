@@ -34,6 +34,8 @@ impl XFlags {
     pub const PLAIN_AIR: Self = Self(1 << 47);
     /// `BuddingAmethystBlock.canClusterGrowAtState`.
     pub const CLUSTER_CAN_GROW: Self = Self(1 << 48);
+    /// Exactly `minecraft:dripstone_block`.
+    pub const DRIPSTONE_BLOCK: Self = Self(1 << 49);
 
     #[inline]
     pub const fn has(self, flag: Self) -> bool {

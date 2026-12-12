@@ -3,8 +3,8 @@
 //! [`Decorator`] answers which placed features a chunk attempts (the game's per-step feature
 //! order, read from the jar's biome and placed-feature JSON) and runs the ported ones over a
 //! [`Region`] of terrain: `amethyst_geode`, `monster_room`, `monster_room_deep`,
-//! `lake_lava_underground` and `lake_lava_surface`. Every other placed feature is reported as
-//! unported by [`Decorator::decorate_chunk`]. [`order`] decides whether the order neighbouring
+//! `lake_lava_underground`, `lake_lava_surface` and `large_dripstone`. Every other placed
+//! feature is reported as unported by [`Decorator::decorate_chunk`]. [`order`] decides whether the order neighbouring
 //! chunks decorate in can change what a stronghold's shell holds.
 //!
 //! The ports are checked against the game's recorded writes with
@@ -17,6 +17,7 @@ pub mod data;
 pub mod decorate;
 pub mod geode;
 pub mod lake;
+pub mod large_dripstone;
 pub mod monster_room;
 pub mod noise;
 pub mod order;

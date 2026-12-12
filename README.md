@@ -58,7 +58,8 @@ seedcrack-portal/
 │   ├── scan_gpu.rs        # Same check as a CUDA kernel
 │   ├── carver/            # Terrain, aquifers and carvers: which stronghold walls are air
 │   ├── structures/        # Mineshafts, trial chambers and ancient cities that cut terrain first
-│   ├── features/          # Geodes, dungeons, lava lakes, and whether decoration order matters
+│   ├── features/          # Geodes, dungeons, lava lakes, large dripstone, and whether decoration order matters
+│   ├── certify/           # The three above chained from a world seed: which shell cells are air when a stronghold places
 │   ├── portal_scan.rs     # Ties layout and eye check together
 │   └── scan_runner.rs     # `scan` command: ranges, checkpoints, output
 ├── tests/data/stronghold_truth/   # Real strongholds recorded from a 1.21.11 server
@@ -97,6 +98,7 @@ What the tests pin down:
 - Predicted eye rolls against the recorded frames of those strongholds
 - Start chunks after the biome search against all 30 recorded strongholds, exactly
 - The predicted start chunk against the biome search, for about 2,000 strongholds and the 30 recorded ones, wherever the prediction is certain
+- The certifier chain (`certify/`) against the game's shell air for 29 strongholds, from the world seed alone (`tests/chain_oracle.rs`); `examples/chain_compare.rs` runs it over a whole oracle dump
 - The known 12-eye seed `-4009611042014201934` is recovered from its predicted start chunk, on the CPU and the GPU
 
 ## Performance

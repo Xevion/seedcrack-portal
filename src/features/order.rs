@@ -17,6 +17,10 @@
 //! Only ported features take part. Unported ones are returned in
 //! [`Analysis::unported`], and structure writes are whatever the [`StructureHook`] supplies.
 //! Chunks two or more away from the center are not decorated: the model is the 3x3 around it.
+//!
+//! `center` is any chunk that holds frames, not only the first one: a portal room can straddle
+//! two chunks, each with its own shell. A chunk that is not decorated first sees what the
+//! chunks decorated before it wrote, so [`decorate_after`] takes those as `earlier`.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -99,6 +103,7 @@ fn simulate<T: FeatureTerrain, H: StructureHook<T>>(
     watch: &[[i32; 3]],
     hook: &mut H,
 ) -> Simulation {
+    hook.reset();
     let mut region = Region::new(terrain, center);
     let mut footprints = BTreeMap::new();
     let mut unported = Vec::new();
@@ -174,6 +179,32 @@ fn opaque_conflict(a: &Footprint, b: &Footprint) -> bool {
         || intersects(&a.opaque, &b.writes)
         || intersects(&b.opaque, &a.reads)
         || intersects(&b.opaque, &a.writes)
+}
+
+/// The center decorated after some chunks, each decorated completely first.
+#[derive(Debug)]
+pub struct Decorated {
+    pub outcome: Outcome,
+    /// Planned features of the decorated chunks that the port does not run.
+    pub unported: Vec<(ChunkPos, Planned)>,
+}
+
+/// What `watch` holds when `center` is decorated after the chunks of `earlier`, in that order.
+///
+/// `earlier` empty is the center decorated alone, as the first chunk of its region.
+pub fn decorate_after<T: FeatureTerrain, H: StructureHook<T>>(
+    decorator: &mut Decorator,
+    terrain: &T,
+    earlier: &[ChunkPos],
+    center: ChunkPos,
+    watch: &[[i32; 3]],
+    hook: &mut H,
+) -> Decorated {
+    let run = simulate(decorator, terrain, earlier, center, watch, hook);
+    Decorated {
+        outcome: run.outcome,
+        unported: run.unported,
+    }
 }
 
 /// The eight neighbours of a chunk, row by row.
