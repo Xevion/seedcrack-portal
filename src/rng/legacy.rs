@@ -1,6 +1,6 @@
 //! Minecraft Legacy RNG (Java's LCG)
 //! Source: net/minecraft/world/level/levelgen/LegacyRandomSource.java
-//! 
+//!
 //! Used for some older features in Minecraft. Modern worldgen uses Xoroshiro128++.
 //! Kept for compatibility and reference purposes.
 
@@ -14,7 +14,7 @@ const LCG_INCREMENT: u64 = 11;
 const LCG_MODULUS_MASK: u64 = 0xFFFF_FFFF_FFFF; // 2^48 - 1
 
 /// Reference implementation of Minecraft's LegacyRandomSource (Java LCG)
-/// Used in tests to validate RNG correctness against Minecraft 1.21.4
+/// Used in tests to validate RNG correctness against Minecraft 1.21.11
 #[allow(dead_code)] // Used in tests for RNG validation
 #[derive(Debug, Clone)]
 pub struct LegacyRandom {
@@ -40,7 +40,9 @@ impl LegacyRandom {
     fn next(&mut self, bits: u32) -> i32 {
         // Replicates LegacyRandomSource.java:43-49
         let old_seed = self.seed;
-        let new_seed = (old_seed.wrapping_mul(LCG_MULTIPLIER).wrapping_add(LCG_INCREMENT))
+        let new_seed = (old_seed
+            .wrapping_mul(LCG_MULTIPLIER)
+            .wrapping_add(LCG_INCREMENT))
             & LCG_MODULUS_MASK;
         self.seed = new_seed;
         (new_seed >> (48 - bits)) as i32
@@ -72,7 +74,7 @@ impl LegacyRandom {
         // Replicates BitRandomSource.java:57-59
         let high = self.next(26) as i64;
         let low = self.next(27) as i64;
-        ((high << 27) + low) as f64 * 1.110223024625156540423631668090820312500e-16_f64
+        ((high << 27) + low) as f64 * 1.1102230246251565e-16_f64
     }
 
     /// Check if portal has all 12 eyes filled
@@ -98,6 +100,30 @@ impl LegacyRandom {
             *eye = self.next_float() > 0.9;
         }
         eyes
+    }
+}
+
+impl LegacyRandom {
+    /// `BitRandomSource.nextInt(bound)`; `bound` must be positive.
+    #[inline]
+    pub fn next_int_bounded(&mut self, bound: i32) -> i32 {
+        debug_assert!(bound > 0);
+        if bound & (bound - 1) == 0 {
+            return ((bound as i64 * self.next(31) as i64) >> 31) as i32;
+        }
+        loop {
+            let bits = self.next(31);
+            let value = bits % bound;
+            if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
+                return value;
+            }
+        }
+    }
+
+    /// `BitRandomSource.nextBoolean`.
+    #[inline]
+    pub fn next_boolean(&mut self) -> bool {
+        self.next(1) != 0
     }
 }
 
@@ -358,10 +384,26 @@ mod tests {
     fn test_seed_0_sequence() {
         #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
         let expected: [f32; 20] = [
-            0.730967760, 0.831440985, 0.240536392, 0.606345177, 0.637417376, 0.309050560,
-            0.550436974, 0.117006600, 0.597545266, 0.781534612, 0.333218396, 0.252776146,
-            0.385189176, 0.613035738, 0.984841526, 0.982819498, 0.879182518, 0.023081839,
-            0.941249132, 0.175976753,
+            0.730967760,
+            0.831440985,
+            0.240536392,
+            0.606345177,
+            0.637417376,
+            0.309050560,
+            0.550436974,
+            0.117006600,
+            0.597545266,
+            0.781534612,
+            0.333218396,
+            0.252776146,
+            0.385189176,
+            0.613035738,
+            0.984841526,
+            0.982819498,
+            0.879182518,
+            0.023081839,
+            0.941249132,
+            0.175976753,
         ];
 
         const EPSILON: f32 = 1e-6;
@@ -383,8 +425,14 @@ mod tests {
     fn test_seed_1_sequence() {
         #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
         let expected: [f32; 8] = [
-            0.730878174, 0.100473166, 0.410080791, 0.407439768, 0.207714796, 0.036235332,
-            0.332717001, 0.658867180,
+            0.730878174,
+            0.100473166,
+            0.410080791,
+            0.407439768,
+            0.207714796,
+            0.036235332,
+            0.332717001,
+            0.658867180,
         ];
 
         const EPSILON: f32 = 1e-6;

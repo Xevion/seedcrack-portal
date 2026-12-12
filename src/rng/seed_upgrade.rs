@@ -1,4 +1,4 @@
-//! Minecraft 1.21.4 seed upgrade functions
+//! Minecraft 1.21.11 seed upgrade functions
 //! Source: net/minecraft/world/level/levelgen/RandomSupport.java
 
 use super::{GOLDEN_RATIO_64, SILVER_RATIO_64};

@@ -4,7 +4,7 @@ mod xoroshiro;
 
 pub use legacy::LegacyRandom;
 pub use seed_upgrade::upgrade_seed_to_128bit;
-pub use xoroshiro::Xoroshiro128PlusPlus;
+pub use xoroshiro::{WorldgenRandom, Xoroshiro128PlusPlus};
 
 /// Shared float conversion constant
 pub(crate) const FLOAT_MULTIPLIER: f32 = 5.9604645E-8; // 2^-24

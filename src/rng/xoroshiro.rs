@@ -1,4 +1,4 @@
-//! Minecraft 1.21.4 Xoroshiro128++ RNG implementation
+//! Minecraft 1.21.11 Xoroshiro128++ RNG and worldgen random implementation
 //! Source: net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus.java
 
 use super::{FLOAT_MULTIPLIER, GOLDEN_RATIO_64, SILVER_RATIO_64};
@@ -82,46 +82,48 @@ impl Xoroshiro128PlusPlus {
     }
 }
 
-/// XoroshiroRandomSource - Wrapper with worldgen seed functions
-/// Source: net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
-/// Reference implementation used in tests to validate RNG correctness
-#[allow(dead_code)] // Used in tests for RNG validation
+/// Xoroshiro-backed `WorldgenRandom`, the random chunk decoration hands to structure pieces.
+///
+/// `WorldgenRandom` extends `LegacyRandomSource`, so `nextLong` is built from two
+/// `next(32)` draws (high word first, low word sign-extended) rather than being the raw
+/// Xoroshiro long. Floats come straight from the Xoroshiro stream.
 #[derive(Debug, Clone)]
-pub struct XoroshiroRandomSource {
+pub struct WorldgenRandom {
     rng: Xoroshiro128PlusPlus,
 }
 
-impl XoroshiroRandomSource {
-    #[allow(dead_code)] // Used in tests
+impl WorldgenRandom {
     pub fn new(seed: i64) -> Self {
         Self {
             rng: Xoroshiro128PlusPlus::from_seed(seed),
         }
     }
 
-    /// Reset with new seed
-    /// Replicates XoroshiroRandomSource.java:44-47
-    #[allow(dead_code)] // Used in tests
+    #[inline]
     pub fn set_seed(&mut self, seed: i64) {
         self.rng = Xoroshiro128PlusPlus::from_seed(seed);
     }
 
-    #[allow(dead_code)] // Used in tests
+    /// `next(32)`: the top 32 bits of one Xoroshiro long, as a signed int.
     #[inline]
-    pub fn next_long(&mut self) -> i64 {
-        self.rng.next_long()
+    pub fn next_int32(&mut self) -> i32 {
+        (self.rng.next_long() as u64 >> 32) as u32 as i32
     }
 
-    #[allow(dead_code)] // Used in tests
+    /// `LegacyRandomSource.nextLong` on top of `next(32)`.
+    #[inline]
+    pub fn next_long(&mut self) -> i64 {
+        let hi = self.next_int32() as i64;
+        let lo = self.next_int32() as i64;
+        (hi << 32).wrapping_add(lo)
+    }
+
     #[inline]
     pub fn next_float(&mut self) -> f32 {
         self.rng.next_float()
     }
 
-    /// Set decoration seed for chunk generation
-    /// Replicates WorldgenRandom.java:40-46
-    /// Returns the computed decoration seed
-    #[allow(dead_code)] // Used in tests
+    /// `WorldgenRandom.setDecorationSeed`; returns the decoration seed.
     pub fn set_decoration_seed(&mut self, world_seed: i64, block_x: i32, block_z: i32) -> i64 {
         self.set_seed(world_seed);
         let m = self.next_long() | 1;
@@ -134,14 +136,13 @@ impl XoroshiroRandomSource {
         decoration_seed
     }
 
-    /// Set feature seed for structure placement
-    /// Replicates WorldgenRandom.java:48-51
-    #[allow(dead_code)] // Used in tests
+    /// `WorldgenRandom.setFeatureSeed`.
     pub fn set_feature_seed(&mut self, decoration_seed: i64, feature_index: i32, step: i32) {
-        let seed = decoration_seed
-            .wrapping_add(feature_index as i64)
-            .wrapping_add(10000_i64.wrapping_mul(step as i64));
-        self.set_seed(seed);
+        self.set_seed(
+            decoration_seed
+                .wrapping_add(feature_index as i64)
+                .wrapping_add(10000_i64.wrapping_mul(step as i64)),
+        );
     }
 }
 
@@ -171,11 +172,36 @@ mod tests {
     #[test]
     fn test_xoroshiro_next_long() {
         let cases: &[(i64, i64, i64, i64)] = &[
-            (0, 3038984756725240190, -3694039286755638414, 4633751808701151732),
-            (1, -1033667707219518978, 6451672561743293322, -1821890263888393630),
-            (42, -4695948378737616609, 7341713790291473579, -7542733514721318211),
-            (12345, -8118485274630516485, 8241557746459281790, 4143755034716878659),
-            (-1, -8676505878415342125, -868585888688873692, -6331679347063163302),
+            (
+                0,
+                3038984756725240190,
+                -3694039286755638414,
+                4633751808701151732,
+            ),
+            (
+                1,
+                -1033667707219518978,
+                6451672561743293322,
+                -1821890263888393630,
+            ),
+            (
+                42,
+                -4695948378737616609,
+                7341713790291473579,
+                -7542733514721318211,
+            ),
+            (
+                12345,
+                -8118485274630516485,
+                8241557746459281790,
+                4143755034716878659,
+            ),
+            (
+                -1,
+                -8676505878415342125,
+                -868585888688873692,
+                -6331679347063163302,
+            ),
         ];
 
         for &(seed, n1, n2, n3) in cases {
@@ -205,12 +231,27 @@ mod tests {
             let actual_f2 = rng.next_float();
             let actual_f3 = rng.next_float();
 
-            assert!((actual_f1 - f1).abs() < EPSILON,
-                "nextFloat(1) failed for seed {}: expected {}, got {}", seed, f1, actual_f1);
-            assert!((actual_f2 - f2).abs() < EPSILON,
-                "nextFloat(2) failed for seed {}: expected {}, got {}", seed, f2, actual_f2);
-            assert!((actual_f3 - f3).abs() < EPSILON,
-                "nextFloat(3) failed for seed {}: expected {}, got {}", seed, f3, actual_f3);
+            assert!(
+                (actual_f1 - f1).abs() < EPSILON,
+                "nextFloat(1) failed for seed {}: expected {}, got {}",
+                seed,
+                f1,
+                actual_f1
+            );
+            assert!(
+                (actual_f2 - f2).abs() < EPSILON,
+                "nextFloat(2) failed for seed {}: expected {}, got {}",
+                seed,
+                f2,
+                actual_f2
+            );
+            assert!(
+                (actual_f3 - f3).abs() < EPSILON,
+                "nextFloat(3) failed for seed {}: expected {}, got {}",
+                seed,
+                f3,
+                actual_f3
+            );
         }
     }
 
@@ -229,74 +270,110 @@ mod tests {
             let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
             let eyes = rng.check_portal_eyes();
             let actual: String = eyes.iter().map(|&b| if b { '1' } else { '0' }).collect();
-            assert_eq!(actual, expected_pattern,
-                "Portal eyes failed for seed {}: expected {}, got {}", seed, expected_pattern, actual);
+            assert_eq!(
+                actual, expected_pattern,
+                "Portal eyes failed for seed {}: expected {}, got {}",
+                seed, expected_pattern, actual
+            );
         }
     }
 
+    // Vectors generated by running the real 1.21.11 WorldgenRandom/XoroshiroRandomSource
+    // (tests/java/WorldgenReference.java): decoration seed, then the first two floats.
     #[test]
-    fn test_xoroshiro_set_decoration_seed() {
+    fn test_worldgen_set_decoration_seed() {
         const EPSILON: f32 = 1e-6;
 
-        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
+        #[allow(clippy::excessive_precision)]
         let cases: &[(i64, i32, i32, i64, f32, f32)] = &[
-            (0, 0, 0, 0, 0.164743662, 0.799745679),
-            (0, 16, 16, 7965871593223180064, 0.908616662, 0.546437204),
-            (0, -32, 48, 2139763126164944304, 0.795112967, 0.043680727),
-            (12345, 0, 0, 12345, 0.559895992, 0.446775734),
-            (12345, 16, 16, 1969159549260240793, 0.068492591, 0.204637229),
-            (-1, 0, 0, -1, 0.529645622, 0.952913821),
-            (-1, 16, 16, 5147515683991040127, 0.447073698, 0.716465890),
+            (0, 0, 0, 0, 0.16474366, 0.7997457),
+            (0, 16, 16, -6363423551466207232, 0.33205426, 0.45228678),
+            (0, -32, 48, -3954633760918031152, 0.07621378, 0.21026528),
+            (0, 1632, 1088, 3009794576948799712, 0.78137004, 0.5214875),
+            (12345, 0, 0, 12345, 0.559896, 0.44677573),
+            (12345, 16, 16, -8255451643406650247, 0.6428337, 0.23964387),
+            (12345, -32, 48, -2476831614839651223, 0.73609877, 0.45293063),
+            (-1, 16, 16, 323290720526500991, 0.44294912, 0.3253526),
+            (-1, -32, 48, 7825676445684439183, 0.8583688, 0.74178153),
+            (
+                -4009611042014201934,
+                16,
+                16,
+                -8294221961918781550,
+                0.5143149,
+                0.9259722,
+            ),
+            (
+                -4009611042014201934,
+                1632,
+                1088,
+                4790338735614175954,
+                0.6139019,
+                0.55016005,
+            ),
         ];
 
         for &(world_seed, block_x, block_z, expected_dec_seed, f1, f2) in cases {
-            let mut rng = XoroshiroRandomSource::new(0);
+            let mut rng = WorldgenRandom::new(0);
             let dec_seed = rng.set_decoration_seed(world_seed, block_x, block_z);
-
-            assert_eq!(dec_seed, expected_dec_seed,
-                "setDecorationSeed failed for ({}, {}, {}): expected {}, got {}",
-                world_seed, block_x, block_z, expected_dec_seed, dec_seed);
-
-            let actual_f1 = rng.next_float();
-            let actual_f2 = rng.next_float();
-
-            assert!((actual_f1 - f1).abs() < EPSILON,
-                "Post-decoration f1 failed for ({}, {}, {}): expected {}, got {}",
-                world_seed, block_x, block_z, f1, actual_f1);
-            assert!((actual_f2 - f2).abs() < EPSILON,
-                "Post-decoration f2 failed for ({}, {}, {}): expected {}, got {}",
-                world_seed, block_x, block_z, f2, actual_f2);
+            assert_eq!(
+                dec_seed, expected_dec_seed,
+                "decoration seed for ({world_seed}, {block_x}, {block_z})"
+            );
+            assert!(
+                (rng.next_float() - f1).abs() < EPSILON,
+                "f1 for ({world_seed}, {block_x}, {block_z})"
+            );
+            assert!(
+                (rng.next_float() - f2).abs() < EPSILON,
+                "f2 for ({world_seed}, {block_x}, {block_z})"
+            );
         }
     }
 
     #[test]
-    fn test_xoroshiro_set_feature_seed() {
+    fn test_worldgen_set_feature_seed_after_decoration() {
         const EPSILON: f32 = 1e-6;
 
-        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
+        #[allow(clippy::excessive_precision)]
         let cases: &[(i64, i32, i32, f32, f32)] = &[
-            (0, 0, 0, 0.164743662, 0.799745679),
-            (0, 0, 1, 0.975834072, 0.275664866),
-            (0, 1, 0, 0.943964720, 0.349745870),
-            (0, 1, 1, 0.344779968, 0.257016182),
-            (12345, 0, 0, 0.559895992, 0.446775734),
-            (12345, 1, 0, 0.477359414, 0.315630555),
-            (-99999, 0, 0, 0.969057918, 0.057901621),
+            (0, 0, 0, 0.82387483, 0.70803916),
+            (0, 16, 16, 0.9259413, 0.19366187),
+            (12345, 1632, 1088, 0.09737998, 0.052990437),
+            (-1, 0, 0, 0.39884186, 0.1050663),
+            (-4009611042014201934, 1632, 1088, 0.29412377, 0.82267946),
         ];
 
-        for &(dec_seed, fi, step, f1, f2) in cases {
-            let mut rng = XoroshiroRandomSource::new(0);
-            rng.set_feature_seed(dec_seed, fi, step);
+        for &(world_seed, block_x, block_z, g1, g2) in cases {
+            let mut rng = WorldgenRandom::new(0);
+            let dec_seed = rng.set_decoration_seed(world_seed, block_x, block_z);
+            rng.set_feature_seed(dec_seed, 19, 4);
+            assert!(
+                (rng.next_float() - g1).abs() < EPSILON,
+                "g1 for ({world_seed}, {block_x}, {block_z})"
+            );
+            assert!(
+                (rng.next_float() - g2).abs() < EPSILON,
+                "g2 for ({world_seed}, {block_x}, {block_z})"
+            );
+        }
+    }
 
-            let actual_f1 = rng.next_float();
-            let actual_f2 = rng.next_float();
+    // A real 12-eye portal from a 1.21.11 server: frames at x 1642..=1646, z 1099..=1103,
+    // all in chunk (102, 68). Its eyes are draws 760..772 of the stronghold feature stream
+    // (step 4, structure index 19) after 760 draws spent by earlier pieces in that chunk.
+    #[test]
+    fn test_known_world_seed_twelve_eye_portal() {
+        let world_seed: i64 = -4009611042014201934;
+        let mut rng = WorldgenRandom::new(0);
+        let dec_seed = rng.set_decoration_seed(world_seed, 102 * 16, 68 * 16);
+        rng.set_feature_seed(dec_seed, 19, 4);
 
-            assert!((actual_f1 - f1).abs() < EPSILON,
-                "setFeatureSeed f1 failed for ({}, {}, {}): expected {}, got {}",
-                dec_seed, fi, step, f1, actual_f1);
-            assert!((actual_f2 - f2).abs() < EPSILON,
-                "setFeatureSeed f2 failed for ({}, {}, {}): expected {}, got {}",
-                dec_seed, fi, step, f2, actual_f2);
+        for _ in 0..760 {
+            rng.next_float();
+        }
+        for frame in 0..12 {
+            assert!(rng.next_float() > 0.9, "frame {frame} should have an eye");
         }
     }
 }
