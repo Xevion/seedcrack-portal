@@ -56,10 +56,8 @@ pub fn generate_stronghold_positions(world_seed: i64) -> Vec<ChunkPos> {
             + STRONGHOLD_DISTANCE as f64 * current_ring_index as f64 * 6.0
             + (rng.next_double() - 0.5) * (STRONGHOLD_DISTANCE as f64 * 2.5);
 
-        // Convert polar to cartesian (in chunk coordinates)
-        // Math.round rounds half up, unlike f64::round
-        let chunk_x = (angle.cos() * distance + 0.5).floor() as i32;
-        let chunk_z = (angle.sin() * distance + 0.5).floor() as i32;
+        let chunk_x = java_round(angle.cos() * distance) as i32;
+        let chunk_z = java_round(angle.sin() * distance) as i32;
 
         positions.push(ChunkPos::new(chunk_x, chunk_z));
 
@@ -85,6 +83,16 @@ pub fn generate_stronghold_positions(world_seed: i64) -> Vec<ChunkPos> {
     }
 
     positions
+}
+
+/// `Math.round`: half up, exact where `floor(x + 0.5)` is not.
+pub(crate) fn java_round(value: f64) -> i64 {
+    let floor = value.floor();
+    (if value - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    }) as i64
 }
 
 /// Calculate the large feature seed for a stronghold at given chunk position.

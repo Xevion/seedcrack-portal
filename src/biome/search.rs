@@ -7,7 +7,7 @@ use super::data::{DataError, RingsPlacement, WorldgenData};
 use super::overworld::overworld_parameters;
 use super::sampler::ClimateSampler;
 use crate::rng::LegacyRandom;
-use crate::stronghold::ChunkPos;
+use crate::stronghold::{ChunkPos, java_round};
 
 /// `BiomeSource.findBiomeHorizontal`'s radius in blocks.
 const SEARCH_RADIUS_BLOCKS: i32 = 112;
@@ -96,16 +96,6 @@ fn ring_entries(world_seed: i64, rings: RingsPlacement) -> Vec<RingEntry> {
         }
     }
     entries
-}
-
-/// `Math.round`: half up, exact where `floor(x + 0.5)` is not.
-fn java_round(value: f64) -> i64 {
-    let floor = value.floor();
-    (if value - floor >= 0.5 {
-        floor + 1.0
-    } else {
-        floor
-    }) as i64
 }
 
 /// A stronghold's real start chunk and how it was reached.
