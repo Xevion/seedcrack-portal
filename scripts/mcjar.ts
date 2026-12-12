@@ -19,7 +19,7 @@ type Config = {
 };
 
 const config: Config = {
-  version: process.env.MC_VERSION || "1.21.4",
+  version: process.env.MC_VERSION || "1.21.11",
   context: 3,
   sourcesJar: process.env.MC_SOURCES_JAR,
   mergedJar: process.env.MC_MERGED_JAR,
@@ -67,7 +67,7 @@ Commands:
   asset-list <path>           List assets matching path/glob
 
 Options:
-  --version <ver>             Filter jars by version substring (default: 1.21.4)
+  --version <ver>             Filter jars by version substring (default: 1.21.11)
   --sources <path>            Override sources jar path
   --merged <path>             Override merged jar path
   --context <n>               Lines of context for grep (default 3)

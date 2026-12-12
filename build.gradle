@@ -25,7 +25,7 @@ loom {
 
 dependencies {
     // Minecraft sources for reverse engineering
-    minecraft "com.mojang:minecraft:1.21.4"
+    minecraft "com.mojang:minecraft:1.21.11"
 
     // Mojang mappings (official names)
     mappings loom.layered() {
