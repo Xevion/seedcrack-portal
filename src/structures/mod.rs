@@ -9,7 +9,7 @@ pub mod jigsaw;
 pub mod mineshaft;
 mod nbt;
 pub mod trial_chambers;
-mod zoom;
+pub mod zoom;
 
 use std::ops::BitOr;
 

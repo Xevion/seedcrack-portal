@@ -8,6 +8,7 @@
 pub mod biome;
 pub mod carver;
 pub mod eye_scan;
+pub mod features;
 pub mod portal_scan;
 pub mod rng;
 pub mod scan_gpu;

@@ -56,10 +56,13 @@ seedcrack-portal/
 │   ├── stronghold_gen.rs  # Stronghold layout and per-chunk draw offsets
 │   ├── eye_scan.rs        # Jump-ahead eye check over the upper 16 seed bits (CPU)
 │   ├── scan_gpu.rs        # Same check as a CUDA kernel
+│   ├── carver/            # Terrain, aquifers and carvers: which stronghold walls are air
+│   ├── structures/        # Mineshafts, trial chambers and ancient cities that cut terrain first
+│   ├── features/          # Geodes, dungeons, lava lakes, and whether decoration order matters
 │   ├── portal_scan.rs     # Ties layout and eye check together
 │   └── scan_runner.rs     # `scan` command: ranges, checkpoints, output
 ├── tests/data/stronghold_truth/   # Real strongholds recorded from a 1.21.11 server
-├── scripts/ground-truth/  # Server, region-file and candidate verification tooling
+├── scripts/ground-truth/  # Server, in-process oracle, region-file and candidate verification tooling
 └── scripts/mcjar.ts       # MC source inspection tool
 ```
 
