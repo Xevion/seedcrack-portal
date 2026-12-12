@@ -97,6 +97,12 @@ What the tests pin down:
 - CPU: about 200M portal checks/s on 16 threads
 - GPU (GTX 1080 Ti): about 6G portal checks/s, bounded by the kernel; layout generation keeps about half the CPU busy
 
+### Why shifted strongholds are not scanned
+
+A shifted stronghold's start chunk depends on which quarts around its ring position are in a preferred biome, and that depends on all 64 seed bits. The ring position and the random stream that picks among those quarts come from the low 48 bits only, so the start chunk is one of the roughly 15x15 chunks around the ring position, and which one cannot be known per layout.
+
+Covering them would mean generating a layout for every chunk in that window and scanning each against all 65,536 upper-bit values: about 225 times the work per stronghold, to cover the remaining 88% instead of 12%. That is about 30 times fewer hits per GPU-second than scanning more low-48-bit seeds at ring positions, and the 2^48 low seeds will not run out, so the scan stays on unshifted strongholds. Candidates whose stronghold turns out to be shifted go to `candidates.shifted.txt`; their predicted layout is not the real one.
+
 ## References
 
 - [Cubiomes](https://github.com/Cubitect/cubiomes) - C library for MC structure finding
