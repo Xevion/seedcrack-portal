@@ -23,7 +23,10 @@ import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.EndPortalFrameBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.CarvingMask;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.ProtoChunk;
+import net.minecraft.world.level.levelgen.Beardifier;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.Xoroshiro128PlusPlus;
@@ -32,6 +35,7 @@ import net.minecraft.world.level.levelgen.carver.ConfiguredWorldCarver;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.StructurePiece;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
+import net.minecraft.world.level.levelgen.structure.pools.JigsawJunction;
 import net.minecraft.world.level.levelgen.structure.structures.StrongholdPieces;
 import net.minecraft.world.level.levelgen.structure.structures.StrongholdStructure;
 import net.minecraft.util.RandomSource;
@@ -50,6 +54,16 @@ public final class Hooks {
     /** The one level being observed; writes and decorations elsewhere are ignored. */
     public static volatile ServerLevel level;
     public static volatile long levelSeed;
+
+    /** When set, every watched chunk records which carve call claimed each watched cell. */
+    public static volatile boolean carveDetail;
+
+    /** When set (with carveDetail), each watched chunk also records its whole carving mask. */
+    public static volatile boolean fullMasks;
+
+    /** When set, every watched chunk records its blocks right after the noise stage and its beardifier. */
+    public static volatile boolean noiseDetail;
+    private static final ConcurrentHashMap<Long, JsonObject> BEARD = new ConcurrentHashMap<>();
 
     public static final ConcurrentHashMap<Long, Watch> WATCH = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, List<JsonObject>> OCC = new ConcurrentHashMap<>();
@@ -76,6 +90,7 @@ public final class Hooks {
     }
 
     public static void reset(ServerLevel lvl, long seed) {
+        BEARD.clear();
         WATCH.clear();
         OCC.clear();
         SERIAL.clear();
@@ -85,6 +100,7 @@ public final class Hooks {
 
     public static void clear() {
         level = null;
+        BEARD.clear();
         WATCH.clear();
         OCC.clear();
         SERIAL.clear();
@@ -139,6 +155,16 @@ public final class Hooks {
         final Map<String, Integer> nameIdx = new HashMap<>();
         final int[] top = new int[256];
         public volatile boolean carveSeen;
+        // Carve detail (only with carveDetail): block ids before the carvers, the claiming carve call
+        // (index + 1 into claimers, 0 = unclaimed) and the block id right after that call.
+        public volatile long[] fullMask;
+        volatile short[] noisePost;
+        short[] pre;
+        short[] post;
+        int[] claim;
+        final List<String> blockNames = new ArrayList<>();
+        final Map<String, Integer> blockIdx = new HashMap<>();
+        final List<Object[]> claimers = new ArrayList<>();
 
         Watch(ChunkPos cp, List<BoundingBox> boxes, int worldMinY, int worldMaxY) {
             this.chunk = cp.toLong();
@@ -197,6 +223,99 @@ public final class Hooks {
 
         int topSolid(int x, int z) {
             return top[((z & 15) << 4) | (x & 15)];
+        }
+
+        synchronized short blockId(String name) {
+            Integer i = blockIdx.get(name);
+            if (i == null) {
+                i = blockNames.size();
+                blockNames.add(name);
+                blockIdx.put(name, i);
+            }
+            return i.shortValue();
+        }
+
+        /** The carve results as JSON: a flat list of watched cells claimed by a carve call. */
+        public JsonObject carveJson() {
+            JsonObject o = new JsonObject();
+            JsonArray names = new JsonArray();
+            blockNames.forEach(names::add);
+            o.add("blocks", names);
+            JsonArray cl = new JsonArray();
+            for (Object[] c : claimers) {
+                JsonArray a = new JsonArray();
+                a.add((String) c[0]);
+                a.add((Integer) c[1]);
+                a.add((Integer) c[2]);
+                cl.add(a);
+            }
+            o.add("claimers", cl);
+            JsonObject preCounts = new JsonObject();
+            JsonArray cells = new JsonArray();
+            JsonArray odd = new JsonArray();
+            int[] counts = new int[blockNames.size()];
+            short stone = blockIdx.getOrDefault("minecraft:stone", (int) -1).shortValue();
+            short deepslate = blockIdx.getOrDefault("minecraft:deepslate", (int) -1).shortValue();
+            forEachCell((idx, x, y, z) -> {
+                counts[pre[idx]]++;
+                if (pre[idx] != stone && pre[idx] != deepslate) {
+                    odd.add(x);
+                    odd.add(y);
+                    odd.add(z);
+                    odd.add((int) pre[idx]);
+                }
+                if (claim[idx] != 0) {
+                    cells.add(x);
+                    cells.add(y);
+                    cells.add(z);
+                    cells.add(claim[idx] - 1);
+                    cells.add((int) pre[idx]);
+                    cells.add((int) post[idx]);
+                }
+            });
+            for (int i = 0; i < counts.length; i++) {
+                if (counts[i] > 0) {
+                    preCounts.addProperty(blockNames.get(i), counts[i]);
+                }
+            }
+            o.add("pre_counts", preCounts);
+            o.add("cells", cells);
+            o.add("odd_pre", odd);
+            if (fullMask != null) {
+                JsonArray words = new JsonArray();
+                for (long word : fullMask) {
+                    words.add(word);
+                }
+                o.add("full_mask", words);
+            }
+            return o;
+        }
+
+        /** The blocks right after the noise stage: every watched cell that is not plain stone. */
+        public JsonObject noiseJson() {
+            JsonObject o = new JsonObject();
+            short[] post = noisePost;
+            JsonArray cells = new JsonArray();
+            if (post != null) {
+                short stone = blockId("minecraft:stone");
+                forEachCell((idx, x, y, z) -> {
+                    if (post[idx] != stone) {
+                        cells.add(x);
+                        cells.add(y);
+                        cells.add(z);
+                        cells.add((int) post[idx]);
+                    }
+                });
+            }
+            JsonArray names = new JsonArray();
+            synchronized (this) {
+                blockNames.forEach(names::add);
+            }
+            o.add("blocks", names);
+            o.add("cells", cells);
+            JsonObject beard = BEARD.get(chunk);
+            o.add("beard", beard == null ? new JsonObject() : beard);
+            return o;
         }
 
         /** Calls {@code f(idx, x, y, z)} for each watched cell. */
@@ -435,6 +554,68 @@ public final class Hooks {
             }
         });
         w.carveSeen = true;
+        if (carveDetail) {
+            w.pre = new short[w.cause.length];
+            w.post = new short[w.cause.length];
+            w.claim = new int[w.cause.length];
+            w.forEachCell((idx, x, y, z) -> w.pre[idx] = w.blockId(blockName(chunk.getBlockState(pos.set(x, y, z)))));
+        }
+    }
+
+    private static String blockName(BlockState st) {
+        return String.valueOf(BuiltInRegistries.BLOCK.getKey(st.getBlock()));
+    }
+
+    /** Called at the end of the noise fill: snapshots the watched cells before the surface stage. */
+    public static void noised(ChunkAccess chunk) {
+        if (!noiseDetail) {
+            return;
+        }
+        Watch w = WATCH.get(chunk.getPos().toLong());
+        if (w == null) {
+            return;
+        }
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        short[] post = new short[w.cause.length];
+        w.forEachCell((idx, x, y, z) -> post[idx] = w.blockId(blockName(chunk.getBlockState(pos.set(x, y, z)))));
+        w.noisePost = post;
+    }
+
+    /** Called with the pieces and junctions the chunk's beardifier was built from. */
+    public static void beardifier(ChunkPos cp, List<Beardifier.Rigid> rigids, List<JigsawJunction> junctions) {
+        if (!noiseDetail || !WATCH.containsKey(cp.toLong())) {
+            return;
+        }
+        JsonObject o = new JsonObject();
+        JsonArray pieces = new JsonArray();
+        for (Beardifier.Rigid r : rigids) {
+            BoundingBox b = r.box();
+            JsonArray a = new JsonArray();
+            a.add(r.terrainAdjustment().name());
+            for (int v : new int[] {b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ(), r.groundLevelDelta()}) {
+                a.add(v);
+            }
+            pieces.add(a);
+        }
+        JsonArray js = new JsonArray();
+        for (JigsawJunction j : junctions) {
+            JsonArray a = new JsonArray();
+            a.add(j.getSourceX());
+            a.add(j.getSourceGroundY());
+            a.add(j.getSourceZ());
+            js.add(a);
+        }
+        o.add("pieces", pieces);
+        o.add("junctions", js);
+        BEARD.put(cp.toLong(), o);
+    }
+
+    /** Records the finished carving mask of a watched chunk (the chunk must be a ProtoChunk). */
+    public static void captureMask(ChunkAccess chunk) {
+        Watch w = WATCH.get(chunk.getPos().toLong());
+        if (w != null && fullMasks && chunk instanceof ProtoChunk pc) {
+            w.fullMask = pc.getOrCreateCarvingMask().toArray();
+        }
     }
 
     public static void carved(ChunkAccess chunk, Holder<ConfiguredWorldCarver<?>> carver, ChunkPos source) {
@@ -444,6 +625,20 @@ public final class Hooks {
         }
         String name = carver.unwrapKey().map(k -> k.identifier().toString()).orElse("unnamed_carver");
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        if (carveDetail && w.claim != null && chunk instanceof ProtoChunk pc) {
+            CarvingMask mask = pc.getOrCreateCarvingMask();
+            int[] claimer = {-1};
+            w.forEachCell((idx, x, y, z) -> {
+                if (w.claim[idx] == 0 && mask.get(x, y, z)) {
+                    if (claimer[0] < 0) {
+                        claimer[0] = w.claimers.size();
+                        w.claimers.add(new Object[] {name, source.x, source.z});
+                    }
+                    w.claim[idx] = claimer[0] + 1;
+                    w.post[idx] = w.blockId(blockName(chunk.getBlockState(pos.set(x, y, z))));
+                }
+            });
+        }
         w.forEachCell((idx, x, y, z) -> {
             if (w.cause[idx] == 0 && chunk.getBlockState(pos.set(x, y, z)).isAir()) {
                 w.set(idx, "carver:" + name);

@@ -70,15 +70,25 @@ import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.PrimaryLevelData;
 import net.minecraft.world.level.storage.ServerLevelData;
 import oracle.Hooks;
+import oracle.MineshaftHooks;
 
 /**
  * Drives the game's own world generation in one JVM and reports, per stronghold portal chunk, the
  * exact number of decoration-stream draws consumed before the portal room's eye rolls.
  *
  * <p>Run through scripts/ground-truth/run_oracle.sh, which builds the instrumented game classes.
+ *
+ * <p>With {@code --carve-detail} each portal chunk also records which carve call claimed every
+ * watched cell and the block before and after it (add {@code --carve-only} to stop at the carvers
+ * status, {@code --full-masks} to keep the whole chunk's carving mask). {@code --noise-detail}
+ * records the watched cells right after the noise stage, plus the structure pieces the chunk's
+ * beardifier used.
  */
 public class StrongholdDrawOracle {
     private static final Gson GSON = new Gson();
+
+    /** Drive the portal chunks only to the carvers status (no features, no neighbors). */
+    private static boolean carveOnly;
 
     /** A level whose seed is chosen per instance instead of by the server's world data. */
     static final class SeededLevel extends ServerLevel {
@@ -156,6 +166,12 @@ public class StrongholdDrawOracle {
         int radius = 1;
         double minutes = 1e6;
         int timeout = 600;
+        String mineshaftOut = null;
+        boolean mineshaftDetail = false;
+        int surveyStarts = 0;
+        boolean carveDetail = false;
+        boolean fullMasks = false;
+        boolean noiseDetail = false;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--out" -> out = args[++i];
@@ -170,13 +186,42 @@ public class StrongholdDrawOracle {
                 case "--radius" -> radius = Integer.parseInt(args[++i]);
                 case "--minutes" -> minutes = Double.parseDouble(args[++i]);
                 case "--timeout" -> timeout = Integer.parseInt(args[++i]);
+                case "--carve-detail" -> carveDetail = true;
+                case "--carve-only" -> carveOnly = true;
+                case "--full-masks" -> fullMasks = true;
+                case "--noise-detail" -> noiseDetail = true;
+                case "--mineshaft-out" -> mineshaftOut = args[++i];
+                case "--mineshaft-detail" -> mineshaftDetail = true;
+                case "--mineshaft-survey" -> surveyStarts = Integer.parseInt(args[++i]);
+                case "--survey-radius" -> surveyRadius = Integer.parseInt(args[++i]);
+                case "--survey-mesa" -> surveyMesaOnly = true;
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
 
+        Hooks.carveDetail = carveDetail;
+        Hooks.fullMasks = fullMasks;
+        Hooks.noiseDetail = noiseDetail;
         Path run = Paths.get("").toAbsolutePath();
         StrongholdDrawOracle oracle = boot(run, order, radius, timeout);
         long deadline = System.nanoTime() + (long) (minutes * 60e9);
+        if (mineshaftOut != null) {
+            MineshaftHooks.out = new PrintWriter(Files.newBufferedWriter(Paths.get(mineshaftOut)));
+            MineshaftHooks.portalMode = mineshaftDetail;
+            MineshaftHooks.survey = surveyStarts > 0;
+        }
+        if (surveyStarts > 0) {
+            surveyWantedStarts = surveyStarts;
+            Random sr = new Random(sampleSeed);
+            for (int i = 0; i < Math.max(sample, 1) && System.nanoTime() < deadline; i++) {
+                long seed = sr.nextLong();
+                oracle.runWorld(seed, null);
+                System.err.println("survey world " + (i + 1) + " seed " + seed);
+            }
+            MineshaftHooks.out.close();
+            oracle.server.halt(true);
+            return;
+        }
         int worlds = 0;
         int targets = 0;
         try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(Paths.get(out)))) {
@@ -371,13 +416,82 @@ public class StrongholdDrawOracle {
         try {
             SeededLevel lvl = created.get();
             Hooks.reset(lvl, seed);
-            results = measure(lvl, seed, selector);
+            results = selector == null ? surveyMeasure(lvl, seed) : measure(lvl, seed, selector);
         } finally {
             done.set(true);
             serverTask.join();
             deleteTree(universe.resolve(name));
         }
         return results;
+    }
+
+    /** Mineshaft survey: starts wanted per world and the chunk radius scanned for their placement. */
+    private static int surveyWantedStarts;
+    private static int surveyRadius = 100;
+    private static boolean surveyMesaOnly;
+
+    /** Decorates every chunk of randomly chosen valid mineshafts so each placement is recorded. */
+    private List<JsonObject> surveyMeasure(SeededLevel lvl, long seed) throws Exception {
+        MineshaftHooks.reset();
+        ChunkGeneratorStructureState gs = lvl.getChunkSource().getGeneratorState();
+        var structures = lvl.registryAccess().lookupOrThrow(Registries.STRUCTURE);
+        Structure normal = structures.getValue(BuiltinStructures.MINESHAFT);
+        Structure mesa = structures.getValue(BuiltinStructures.MINESHAFT_MESA);
+        StructureSet set = null;
+        for (var h : gs.possibleStructureSets()) {
+            if (h.value().structures().stream().anyMatch(e -> e.structure().value() == normal)) {
+                set = h.value();
+            }
+        }
+        if (set == null) {
+            throw new IllegalStateException("no mineshaft structure set");
+        }
+        List<ChunkPos> candidates = new ArrayList<>();
+        for (int x = -surveyRadius; x <= surveyRadius; x++) {
+            for (int z = -surveyRadius; z <= surveyRadius; z++) {
+                if (set.placement().isStructureChunk(gs, x, z)) {
+                    candidates.add(new ChunkPos(x, z));
+                }
+            }
+        }
+        java.util.Collections.shuffle(candidates, new Random(seed ^ 0xA5A5A5L));
+        int done = 0;
+        int chunksDecorated = 0;
+        for (ChunkPos c : candidates) {
+            if (done >= surveyWantedStarts) {
+                break;
+            }
+            ChunkAccess ca = chunk(lvl, c.x, c.z, ChunkStatus.STRUCTURE_STARTS).get(timeoutSeconds, TimeUnit.SECONDS);
+            StructureStart ssNormal = ca.getStartForStructure(normal);
+            StructureStart ssMesa = ca.getStartForStructure(mesa);
+            boolean validNormal = ssNormal != null && ssNormal.isValid();
+            boolean validMesa = ssMesa != null && ssMesa.isValid();
+            MineshaftHooks.candidate(seed, c, validNormal, validMesa);
+            StructureStart ss = validNormal && !surveyMesaOnly ? ssNormal : validMesa ? ssMesa : null;
+            if (ss == null) {
+                continue;
+            }
+            TreeSet<long[]> targets = new TreeSet<>(Comparator.<long[]>comparingLong(a -> a[0]).thenComparingLong(a -> a[1]));
+            for (StructurePiece p : ss.getPieces()) {
+                BoundingBox bb = p.getBoundingBox();
+                for (int cx = bb.minX() >> 4; cx <= bb.maxX() >> 4; cx++) {
+                    for (int cz = bb.minZ() >> 4; cz <= bb.maxZ() >> 4; cz++) {
+                        targets.add(new long[] {cx, cz});
+                    }
+                }
+            }
+            List<CompletableFuture<ChunkAccess>> futs = new ArrayList<>();
+            for (long[] t : targets) {
+                futs.add(chunk(lvl, (int) t[0], (int) t[1], ChunkStatus.FEATURES));
+            }
+            for (CompletableFuture<ChunkAccess> f : futs) {
+                f.get(timeoutSeconds, TimeUnit.SECONDS);
+            }
+            chunksDecorated += targets.size();
+            done++;
+            System.err.println("seed " + seed + ": mineshaft " + done + "/" + surveyWantedStarts + " at " + c + ", " + targets.size() + " chunks, total " + chunksDecorated);
+        }
+        return List.of();
     }
 
     private List<JsonObject> measure(SeededLevel lvl, long seed, Selector selector) throws Exception {
@@ -484,7 +598,8 @@ public class StrongholdDrawOracle {
             }
 
             CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
-            if (order == Order.NBR) {
+            ChunkStatus target = carveOnly ? ChunkStatus.CARVERS : ChunkStatus.FEATURES;
+            if (order == Order.NBR && !carveOnly) {
                 List<CompletableFuture<ChunkAccess>> nbrs = new ArrayList<>();
                 int x0 = (room.minX() >> 4) - radius;
                 int x1 = (room.maxX() >> 4) + radius;
@@ -502,7 +617,10 @@ public class StrongholdDrawOracle {
                 chain = CompletableFuture.allOf(nbrs.toArray(new CompletableFuture[0]));
             }
             for (long[] pc : portalChunks) {
-                chain = chain.thenCompose(v -> chunk(lvl, (int) pc[0], (int) pc[1], ChunkStatus.FEATURES)).thenApply(c2 -> null);
+                chain = chain.thenCompose(v -> chunk(lvl, (int) pc[0], (int) pc[1], target)).<Void>thenApply(c2 -> {
+                    Hooks.captureMask(c2);
+                    return null;
+                });
             }
             final int portalIdx = portal;
             return chain.thenApply(v -> finish(lvl, res, start, portalIdx, pieces, portalChunks));
@@ -530,6 +648,12 @@ public class StrongholdDrawOracle {
             cj.add("occurrences", occs);
             Hooks.Watch w = Hooks.watchOf(cp);
             cj.addProperty("watch_carve_seen", w != null && w.carveSeen);
+            if (w != null && Hooks.carveDetail) {
+                cj.add("carve", w.carveJson());
+            }
+            if (w != null && Hooks.noiseDetail) {
+                cj.add("noise", w.noiseJson());
+            }
             chunks.add(cj);
         }
         res.add("chunks", chunks);

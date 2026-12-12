@@ -67,8 +67,27 @@ PATCHES = {
 """,
         ),
     ],
-    # NoiseBasedChunkGenerator.applyCarvers: report the pre-carver state and each carve call.
+    # Beardifier.forStructuresInChunk: report the pieces and junctions that bend a chunk's terrain.
+    "world/level/levelgen/Beardifier.java": [
+        (
+            """				return new Beardifier(List.copyOf(list2), List.copyOf(list3), boundingBox3);
+""",
+            """				oracle.Hooks.beardifier(chunkPos, list2, list3);
+				return new Beardifier(List.copyOf(list2), List.copyOf(list3), boundingBox3);
+""",
+        ),
+    ],
+    # NoiseBasedChunkGenerator: the end of the noise fill, and applyCarvers' pre-carver state and carve calls.
     "world/level/levelgen/NoiseBasedChunkGenerator.java": [
+        (
+            """		noiseChunk.stopInterpolation();
+		return chunkAccess;
+""",
+            """		noiseChunk.stopInterpolation();
+		oracle.Hooks.noised(chunkAccess);
+		return chunkAccess;
+""",
+        ),
         (
             """			CarvingMask carvingMask = ((ProtoChunk)chunkAccess).getOrCreateCarvingMask();
 """,
@@ -81,6 +100,72 @@ PATCHES = {
 """,
             """							configuredWorldCarver.carve(carvingContext, chunkAccess, biomeManager2::getBiome, worldgenRandom, aquifer, chunkPos2, carvingMask);
 							oracle.Hooks.carved(chunkAccess, holder, chunkPos2);
+""",
+        ),
+    ],
+    # ChunkStatusTasks: the chunk as the carvers leave it, the baseline for what decoration changes.
+    "world/level/chunk/status/ChunkStatusTasks.java": [
+        (
+            """				serverLevel.structureManager().forWorldGenRegion(worldGenRegion),
+				chunkAccess
+			);
+		return CompletableFuture.completedFuture(chunkAccess);
+""",
+            """				serverLevel.structureManager().forWorldGenRegion(worldGenRegion),
+				chunkAccess
+			);
+		oracle.MineshaftHooks.carversDone(serverLevel, chunkAccess);
+		return CompletableFuture.completedFuture(chunkAccess);
+""",
+        ),
+    ],
+    # MineshaftPieces: report each piece's invalid-location verdict and the biome it looked at.
+    "world/level/levelgen/structure/structures/MineshaftPieces.java": [
+        (
+            """	@Nullable
+	private static MineshaftPieces.MineShaftPiece createRandomShaftPiece(""",
+            """	private static MineshaftPieces.@Nullable MineShaftPiece createRandomShaftPiece(""",
+        ),
+        (
+            """	@Nullable
+	static MineshaftPieces.MineShaftPiece generateAndAddPiece(""",
+            """	static MineshaftPieces.@Nullable MineShaftPiece generateAndAddPiece(""",
+        ),
+        (
+            """		protected boolean isInInvalidLocation(LevelAccessor levelAccessor, BoundingBox boundingBox) {
+""",
+            """		protected boolean isInInvalidLocation(LevelAccessor levelAccessor, BoundingBox boundingBox) {
+			boolean oracleResult = this.isInInvalidLocation0(levelAccessor, boundingBox);
+			oracle.MineshaftHooks.invalid(this, levelAccessor, boundingBox, oracleResult);
+			return oracleResult;
+		}
+
+		protected boolean isInInvalidLocation0(LevelAccessor levelAccessor, BoundingBox boundingBox) {
+""",
+        ),
+    ],
+    # ChunkGenerator.applyBiomeDecoration: bracket each structure start's placement in the chunk.
+    "world/level/chunk/ChunkGenerator.java": [
+        (
+            """for (Structure structure : (List)map.getOrDefault(k, Collections.emptyList())) {""",
+            """for (Structure structure : (List<Structure>)map.getOrDefault(k, Collections.emptyList())) {""",
+        ),
+        (
+            """							worldgenRandom.setFeatureSeed(l, m, k);
+""",
+            """							worldgenRandom.setFeatureSeed(l, m, k);
+							final int oracleIndex = m;
+							final int oracleStep = k;
+""",
+        ),
+        (
+            """									.forEach(structureStart -> structureStart.placeInChunk(worldGenLevel, structureManager, this, worldgenRandom, getWritableArea(chunkAccess), chunkPos));
+""",
+            """									.forEach(structureStart -> {
+										Object oracleMine = oracle.MineshaftHooks.begin(structureStart, worldGenLevel, chunkAccess, worldgenRandom, oracleIndex, oracleStep, chunkPos);
+										structureStart.placeInChunk(worldGenLevel, structureManager, this, worldgenRandom, getWritableArea(chunkAccess), chunkPos);
+										oracle.MineshaftHooks.end(oracleMine);
+									});
 """,
         ),
     ],
