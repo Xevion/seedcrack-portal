@@ -64,7 +64,7 @@ fn smoothstep(t: f64) -> f64 {
 
 /// `PerlinNoise.wrap`: keeps coordinates small enough to stay precise.
 #[inline]
-fn wrap(value: f64) -> f64 {
+pub(crate) fn wrap(value: f64) -> f64 {
     value - floor_i64(value / 3.3554432E7 + 0.5) as f64 * 3.3554432E7
 }
 
@@ -106,9 +106,24 @@ impl ImprovedNoise {
     }
 
     fn noise(&self, x: f64, y: f64, z: f64) -> f64 {
+        self.noise_with_y_limit(x, y, z, 0.0, 0.0)
+    }
+
+    /// `noise(x, y, z, yScale, yMax)`: the deprecated overload `BlendedNoise` samples with.
+    fn noise_with_y_limit(&self, x: f64, y: f64, z: f64, y_scale: f64, y_max: f64) -> f64 {
         let (x, y, z) = (x + self.xo, y + self.yo, z + self.zo);
         let (xi, yi, zi) = (floor_i32(x), floor_i32(y), floor_i32(z));
-        let (xf, yf, zf) = (x - f64::from(xi), y - f64::from(yi), z - f64::from(zi));
+        let (xf, yf_full, zf) = (x - f64::from(xi), y - f64::from(yi), z - f64::from(zi));
+        let yf = if y_scale == 0.0 {
+            yf_full
+        } else {
+            let limit = if y_max >= 0.0 && y_max < yf_full {
+                y_max
+            } else {
+                yf_full
+            };
+            yf_full - f64::from(floor_i32(limit / y_scale + f64::from(1.0E-7_f32))) * y_scale
+        };
 
         let a = self.perm(xi);
         let b = self.perm(xi + 1);
@@ -126,7 +141,7 @@ impl ImprovedNoise {
         let c011 = Self::grad(self.perm(ab + zi + 1), xf, yf - 1.0, zf - 1.0);
         let c111 = Self::grad(self.perm(bb + zi + 1), xf - 1.0, yf - 1.0, zf - 1.0);
 
-        let (sx, sy, sz) = (smoothstep(xf), smoothstep(yf), smoothstep(zf));
+        let (sx, sy, sz) = (smoothstep(xf), smoothstep(yf_full), smoothstep(zf));
         let lerp2 = |a: f64, b: f64, c: f64, d: f64| lerp(sy, lerp(sx, a, b), lerp(sx, c, d));
         lerp(
             sz,
@@ -227,6 +242,100 @@ impl NormalNoise {
     }
 }
 
+/// `BlendedNoise`: the 3D base terrain noise, built from three legacy-initialised Perlin stacks.
+#[derive(Debug, Clone)]
+pub struct BlendedNoise {
+    min_limit: Vec<ImprovedNoise>,
+    max_limit: Vec<ImprovedNoise>,
+    main: Vec<ImprovedNoise>,
+    xz_multiplier: f64,
+    y_multiplier: f64,
+    xz_factor: f64,
+    y_factor: f64,
+    smear_scale_multiplier: f64,
+}
+
+impl BlendedNoise {
+    /// `withNewRandom` of the jar's `old_blended_noise`: the stacks draw from `random` in turn.
+    pub fn create(
+        random: &mut XoroshiroRandom,
+        xz_scale: f64,
+        y_scale: f64,
+        xz_factor: f64,
+        y_factor: f64,
+        smear_scale_multiplier: f64,
+    ) -> Self {
+        let mut stack = |octaves: usize| -> Vec<ImprovedNoise> {
+            (0..octaves).map(|_| ImprovedNoise::new(random)).collect()
+        };
+        let min_limit = stack(16);
+        let max_limit = stack(16);
+        let main = stack(8);
+        Self {
+            min_limit,
+            max_limit,
+            main,
+            xz_multiplier: 684.412 * xz_scale,
+            y_multiplier: 684.412 * y_scale,
+            xz_factor,
+            y_factor,
+            smear_scale_multiplier,
+        }
+    }
+
+    pub fn value(&self, block_x: i32, block_y: i32, block_z: i32) -> f64 {
+        let d = f64::from(block_x) * self.xz_multiplier;
+        let e = f64::from(block_y) * self.y_multiplier;
+        let f = f64::from(block_z) * self.xz_multiplier;
+        let g = d / self.xz_factor;
+        let h = e / self.y_factor;
+        let i = f / self.xz_factor;
+        let j = self.y_multiplier * self.smear_scale_multiplier;
+        let k = j / self.y_factor;
+        let mut l = 0.0;
+        let mut m = 0.0;
+        let mut n = 0.0;
+        let mut o = 1.0;
+        for octave in &self.main {
+            n += octave.noise_with_y_limit(wrap(g * o), wrap(h * o), wrap(i * o), k * o, h * o) / o;
+            o /= 2.0;
+        }
+        #[expect(
+            clippy::manual_midpoint,
+            reason = "must match Java's arithmetic exactly"
+        )]
+        let q = (n / 10.0 + 1.0) / 2.0;
+        let skip_min = q >= 1.0;
+        let skip_max = q <= 0.0;
+        o = 1.0;
+        for (min, max) in self.min_limit.iter().zip(&self.max_limit) {
+            let s = wrap(d * o);
+            let t = wrap(e * o);
+            let u = wrap(f * o);
+            let v = j * o;
+            if !skip_min {
+                l += min.noise_with_y_limit(s, t, u, v, e * o) / o;
+            }
+            if !skip_max {
+                m += max.noise_with_y_limit(s, t, u, v, e * o) / o;
+            }
+            o /= 2.0;
+        }
+        clamped_lerp(q, l / 512.0, m / 512.0) / 128.0
+    }
+}
+
+/// `Mth.clampedLerp(t, start, end)` on doubles.
+fn clamped_lerp(t: f64, start: f64, end: f64) -> f64 {
+    if t < 0.0 {
+        start
+    } else if t > 1.0 {
+        end
+    } else {
+        lerp(t, start, end)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use assert2::check;
@@ -258,5 +367,23 @@ mod tests {
                     -0.074_456_326_702_072_7,
                 ]
         );
+    }
+
+    /// `BlendedNoise` built from `XoroshiroRandomSource(42)`, as raw double bits.
+    #[test]
+    fn blended_noise_matches_the_jar() {
+        let noise =
+            BlendedNoise::create(&mut XoroshiroRandom::new(42), 0.25, 0.125, 80.0, 160.0, 8.0);
+        let expected: [(i32, i32, i32, i64); 6] = [
+            (0, 0, 0, -4645869085323668892),
+            (100, -20, -300, -4640597830403919360),
+            (-1234, 63, 5678, -4629559482278045021),
+            (17, 200, -3, 4590389478232371237),
+            (4096, -64, 4096, -4625813586756639324),
+            (-5, -33, 77, -4620817940730386445),
+        ];
+        for (x, y, z, bits) in expected {
+            check!(noise.value(x, y, z).to_bits() as i64 == bits, "{x} {y} {z}");
+        }
     }
 }

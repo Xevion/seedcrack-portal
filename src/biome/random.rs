@@ -57,6 +57,12 @@ impl XoroshiroRandom {
         (product >> 32) as i32
     }
 
+    /// `nextFloat()`: 24 bits scaled by 2^-24.
+    #[inline]
+    pub fn next_float(&mut self) -> f32 {
+        self.rng.next_float()
+    }
+
     /// `nextDouble()`: 53 bits scaled by 2^-53.
     #[inline]
     pub fn next_double(&mut self) -> f64 {
@@ -72,6 +78,18 @@ impl XoroshiroRandom {
 }
 
 impl PositionalFactory {
+    /// `at(x, y, z)`: the stream a block position seeds, as in `Mth.getSeed`.
+    pub fn at(&self, x: i32, y: i32, z: i32) -> XoroshiroRandom {
+        let mut seed = i64::from(x.wrapping_mul(3129871))
+            ^ i64::from(z).wrapping_mul(116129781)
+            ^ i64::from(y);
+        seed = seed
+            .wrapping_mul(seed)
+            .wrapping_mul(42317861)
+            .wrapping_add(seed.wrapping_mul(11));
+        XoroshiroRandom::from_pair((seed >> 16) ^ self.lo, self.hi)
+    }
+
     /// `fromHashOf`: the MD5 of the name, halves big-endian, xored with the factory's pair.
     pub fn from_hash_of(&self, name: &str) -> XoroshiroRandom {
         let digest: [u8; 16] = Md5::digest(name.as_bytes()).into();

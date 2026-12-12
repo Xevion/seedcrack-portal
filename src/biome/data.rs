@@ -236,7 +236,7 @@ fn expand_tag(
     Ok(())
 }
 
-fn candidate_jars() -> Vec<PathBuf> {
+pub(crate) fn candidate_jars() -> Vec<PathBuf> {
     if let Some(explicit) = std::env::var_os("MC_JAR") {
         return vec![PathBuf::from(explicit)];
     }

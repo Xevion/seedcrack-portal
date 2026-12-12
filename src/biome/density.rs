@@ -1,11 +1,13 @@
 //! The slice of the density function language the overworld climate roots use, read from the jar.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use serde_json::Value;
 
 use super::data::{DataError, WorldgenData, malformed, strip_namespace};
+use super::noise::BlendedNoise;
 
 /// The six climate roots of the overworld noise router.
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +70,68 @@ enum Node {
     Spline(Spline),
     BlendAlpha,
     BlendOffset,
+    /// `interpolated`: transparent unless evaluated through a [`ChunkGrid`].
+    Interpolated(usize),
+    /// `flat_cache`: transparent unless evaluated through a [`ChunkGrid`].
+    FlatCache(usize),
+    RangeChoice {
+        input: usize,
+        min_inclusive: f64,
+        max_exclusive: f64,
+        in_range: usize,
+        out_of_range: usize,
+    },
+    WeirdScaledSampler {
+        input: usize,
+        noise: usize,
+        mapper: RarityMapper,
+    },
+    OldBlendedNoise,
+    /// `DensityFunctions.FindTopSurface`: the highest cell-aligned height whose density is positive.
+    FindTopSurface {
+        density: usize,
+        upper_bound: usize,
+        lower_bound: i32,
+        cell_height: i32,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RarityMapper {
+    Type1,
+    Type2,
+}
+
+impl RarityMapper {
+    /// `NoiseRouterData.QuantizedSpaghettiRarity`.
+    fn get(self, value: f64) -> f64 {
+        match self {
+            Self::Type1 => {
+                if value < -0.5 {
+                    0.75
+                } else if value < 0.0 {
+                    1.0
+                } else if value < 0.5 {
+                    1.5
+                } else {
+                    2.0
+                }
+            }
+            Self::Type2 => {
+                if value < -0.75 {
+                    0.5
+                } else if value < -0.5 {
+                    0.75
+                } else if value < 0.5 {
+                    1.0
+                } else if value < 0.75 {
+                    2.0
+                } else {
+                    3.0
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +159,8 @@ enum SplineValue {
 #[derive(Debug)]
 pub struct Graph {
     nodes: Vec<Node>,
+    /// `old_blended_noise` parameters: `xz_scale`, `y_scale`, `xz_factor`, `y_factor`, `smear`.
+    pub blended_noise: Option<[f64; 5]>,
     /// Noise names without namespace, indexed by the nodes that sample them.
     pub noise_names: Vec<String>,
     pub roots: Roots,
@@ -102,6 +168,7 @@ pub struct Graph {
 
 struct Compiler<'a> {
     data: &'a WorldgenData,
+    blended_noise: Option<[f64; 5]>,
     nodes: Vec<Node>,
     noise_names: Vec<String>,
     named: HashMap<String, usize>,
@@ -170,6 +237,7 @@ impl Compiler<'_> {
             .ok_or_else(|| malformed(format!("density function field {field}")))
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per density function type")]
     fn object(&mut self, value: &Value) -> Result<usize, DataError> {
         let kind = value
             .get("type")
@@ -177,8 +245,37 @@ impl Compiler<'_> {
             .map(strip_namespace)
             .ok_or_else(|| malformed("density function without a type"))?;
         let node = match kind {
-            "flat_cache" | "cache_2d" | "cache_once" | "cache_all_in_cell" | "interpolated" => {
+            "cache_2d" | "cache_once" | "cache_all_in_cell" | "blend_density" => {
                 return self.field(value, "argument");
+            }
+            "interpolated" => Node::Interpolated(self.field(value, "argument")?),
+            "flat_cache" => Node::FlatCache(self.field(value, "argument")?),
+            "range_choice" => Node::RangeChoice {
+                input: self.field(value, "input")?,
+                min_inclusive: Self::number(value, "min_inclusive")?,
+                max_exclusive: Self::number(value, "max_exclusive")?,
+                in_range: self.field(value, "when_in_range")?,
+                out_of_range: self.field(value, "when_out_of_range")?,
+            },
+            "weird_scaled_sampler" => Node::WeirdScaledSampler {
+                input: self.field(value, "input")?,
+                noise: self.noise_index(&value["noise"])?,
+                mapper: match value.get("rarity_value_mapper").and_then(Value::as_str) {
+                    Some("type_1") => RarityMapper::Type1,
+                    Some("type_2") => RarityMapper::Type2,
+                    other => return Err(malformed(format!("rarity_value_mapper {other:?}"))),
+                },
+            },
+            "old_blended_noise" => {
+                let parameters = [
+                    Self::number(value, "xz_scale")?,
+                    Self::number(value, "y_scale")?,
+                    Self::number(value, "xz_factor")?,
+                    Self::number(value, "y_factor")?,
+                    Self::number(value, "smear_scale_multiplier")?,
+                ];
+                self.blended_noise = Some(parameters);
+                Node::OldBlendedNoise
             }
             "add" | "mul" | "min" | "max" => {
                 let a = self.field(value, "argument1")?;
@@ -249,6 +346,21 @@ impl Compiler<'_> {
             }
             "blend_alpha" => Node::BlendAlpha,
             "blend_offset" => Node::BlendOffset,
+            "find_top_surface" => {
+                let int = |field: &str| {
+                    value
+                        .get(field)
+                        .and_then(Value::as_i64)
+                        .and_then(|number| i32::try_from(number).ok())
+                        .ok_or_else(|| malformed(format!("find_top_surface {field}")))
+                };
+                Node::FindTopSurface {
+                    density: self.field(value, "density")?,
+                    upper_bound: self.field(value, "upper_bound")?,
+                    lower_bound: int("lower_bound")?,
+                    cell_height: int("cell_height")?,
+                }
+            }
             other => return Err(malformed(format!("unsupported density function {other}"))),
         };
         Ok(self.push(node))
@@ -304,8 +416,17 @@ impl Graph {
     }
 
     pub fn build(data: &WorldgenData) -> Result<Self, DataError> {
+        Self::build_with(data, &[]).map(|(graph, _)| graph)
+    }
+
+    /// The climate roots plus the named router entries, whose roots are returned in order.
+    pub fn build_with(
+        data: &WorldgenData,
+        extra: &[&str],
+    ) -> Result<(Self, Vec<usize>), DataError> {
         let mut compiler = Compiler {
             data,
+            blended_noise: None,
             nodes: Vec::new(),
             noise_names: Vec::new(),
             named: HashMap::new(),
@@ -324,11 +445,19 @@ impl Graph {
             depth: root("depth")?,
             weirdness: root("ridges")?,
         };
-        Ok(Self {
-            nodes: compiler.nodes,
-            noise_names: compiler.noise_names,
-            roots,
-        })
+        let extra_roots = extra
+            .iter()
+            .map(|name| root(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((
+            Self {
+                nodes: compiler.nodes,
+                blended_noise: compiler.blended_noise,
+                noise_names: compiler.noise_names,
+                roots,
+            },
+            extra_roots,
+        ))
     }
 
     pub fn scratch(&self) -> Scratch {
@@ -350,10 +479,72 @@ impl Graph {
         Eval {
             graph: self,
             noises,
+            blended: None,
+            grid: None,
+            how: Interpolation::Cell,
             scratch,
             position,
         }
         .node(root)
+    }
+
+    /// Evaluates `root` as the chunk's `NoiseChunk` would: `interpolated` nodes blend the corner
+    /// values of their cell and `flat_cache` nodes read their quart column.
+    #[expect(clippy::too_many_arguments, reason = "one evaluation context")]
+    pub fn compute_in_chunk(
+        &self,
+        root: usize,
+        noises: &[super::noise::NormalNoise],
+        blended: Option<&BlendedNoise>,
+        grid: &ChunkGrid,
+        how: Interpolation,
+        scratch: &mut Scratch,
+        position: [i32; 3],
+    ) -> f64 {
+        Eval {
+            graph: self,
+            noises,
+            blended,
+            grid: Some(grid),
+            how,
+            scratch,
+            position,
+        }
+        .node(root)
+    }
+}
+
+/// Lowest cell row of the overworld noise (`noise.min_y` is -64, cells are 8 tall and 4 wide).
+const CELL_MIN_Y: i32 = -64;
+const CELL_HEIGHT: i32 = 8;
+const CELL_WIDTH: i32 = 4;
+
+/// How `NoiseInterpolator` blends corner values at a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interpolation {
+    /// `Mth.lerp3` over the cell, as `cache_all_in_cell` fills it (the final density).
+    Cell,
+    /// Lerp along y, then x, then z, as the block loop's `updateForY/X/Z` leave it (ore veins).
+    Stepwise,
+}
+
+/// The per-chunk caches of one `NoiseChunk`: corner values and flat-cache columns.
+#[derive(Debug)]
+pub struct ChunkGrid {
+    min_x: i32,
+    min_z: i32,
+    corners: RefCell<HashMap<(usize, [i32; 3]), f64>>,
+    flats: RefCell<HashMap<(usize, i32, i32), f64>>,
+}
+
+impl ChunkGrid {
+    pub fn new(chunk_x: i32, chunk_z: i32) -> Self {
+        Self {
+            min_x: chunk_x * 16,
+            min_z: chunk_z * 16,
+            corners: RefCell::new(HashMap::new()),
+            flats: RefCell::new(HashMap::new()),
+        }
     }
 }
 
@@ -379,6 +570,9 @@ impl Scratch {
 struct Eval<'a> {
     graph: &'a Graph,
     noises: &'a [super::noise::NormalNoise],
+    blended: Option<&'a BlendedNoise>,
+    grid: Option<&'a ChunkGrid>,
+    how: Interpolation,
     scratch: &'a mut Scratch,
     position: [i32; 3],
 }
@@ -394,9 +588,10 @@ impl Eval<'_> {
         value
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per density function type")]
     fn compute(&mut self, index: usize) -> f64 {
-        let [x, y, z] = self.position;
-        let (x, y, z) = (f64::from(x), f64::from(y), f64::from(z));
+        let [block_x, block_y, block_z] = self.position;
+        let (x, y, z) = (f64::from(block_x), f64::from(block_y), f64::from(block_z));
         let graph = self.graph;
         match &graph.nodes[index] {
             Node::Constant(value) => *value,
@@ -451,7 +646,178 @@ impl Eval<'_> {
             Node::Spline(spline) => f64::from(self.spline(spline)),
             Node::BlendAlpha => 1.0,
             Node::BlendOffset => 0.0,
+            Node::Interpolated(argument) => match self.grid {
+                None => self.node(*argument),
+                Some(grid) => self.interpolated(grid, *argument),
+            },
+            Node::FlatCache(argument) => match self.grid {
+                None => self.node(*argument),
+                Some(grid) => self.flat_cache(grid, *argument, index),
+            },
+            Node::RangeChoice {
+                input,
+                min_inclusive,
+                max_exclusive,
+                in_range,
+                out_of_range,
+            } => {
+                let value = self.node(*input);
+                if value >= *min_inclusive && value < *max_exclusive {
+                    self.node(*in_range)
+                } else {
+                    self.node(*out_of_range)
+                }
+            }
+            Node::WeirdScaledSampler {
+                input,
+                noise,
+                mapper,
+            } => {
+                let scale = mapper.get(self.node(*input));
+                scale
+                    * self.noises[*noise]
+                        .value(x / scale, y / scale, z / scale)
+                        .abs()
+            }
+            Node::OldBlendedNoise => {
+                #[expect(clippy::expect_used, reason = "callers pass the world's blended noise")]
+                let blended = self
+                    .blended
+                    .expect("a graph with old_blended_noise needs its BlendedNoise");
+                blended.value(block_x, block_y, block_z)
+            }
+            Node::FindTopSurface {
+                density,
+                upper_bound,
+                lower_bound,
+                cell_height,
+            } => {
+                let top = (self.node(*upper_bound) / f64::from(*cell_height)).floor() as i32
+                    * cell_height;
+                if top <= *lower_bound {
+                    return f64::from(*lower_bound);
+                }
+                let mut scratch = graph.scratch();
+                let mut height = top;
+                while height >= *lower_bound {
+                    scratch.next_point();
+                    let sampled = Eval {
+                        graph,
+                        noises: self.noises,
+                        blended: self.blended,
+                        grid: self.grid,
+                        how: self.how,
+                        scratch: &mut scratch,
+                        position: [block_x, height, block_z],
+                    }
+                    .node(*density);
+                    if sampled > 0.0 {
+                        return f64::from(height);
+                    }
+                    height -= cell_height;
+                }
+                f64::from(*lower_bound)
+            }
         }
+    }
+
+    /// A corner of a cell: the wrapped function at that block, as `fillSlice` computes it.
+    fn corner(&self, grid: &ChunkGrid, argument: usize, at: [i32; 3]) -> f64 {
+        if let Some(&cached) = grid.corners.borrow().get(&(argument, at)) {
+            return cached;
+        }
+        let mut scratch = self.graph.scratch();
+        scratch.next_point();
+        let value = Eval {
+            graph: self.graph,
+            noises: self.noises,
+            blended: self.blended,
+            grid: self.grid,
+            how: self.how,
+            scratch: &mut scratch,
+            position: at,
+        }
+        .node(argument);
+        grid.corners.borrow_mut().insert((argument, at), value);
+        value
+    }
+
+    /// `NoiseInterpolator.compute` at the current block.
+    fn interpolated(&self, grid: &ChunkGrid, argument: usize) -> f64 {
+        let [block_x, block_y, block_z] = self.position;
+        let in_x = (block_x - grid.min_x).rem_euclid(CELL_WIDTH);
+        let in_z = (block_z - grid.min_z).rem_euclid(CELL_WIDTH);
+        let in_y = (block_y - CELL_MIN_Y).rem_euclid(CELL_HEIGHT);
+        let (start_x, start_y, start_z) = (block_x - in_x, block_y - in_y, block_z - in_z);
+        let mut c = [[[0.0_f64; 2]; 2]; 2];
+        for (ix, plane) in c.iter_mut().enumerate() {
+            for (iy, row) in plane.iter_mut().enumerate() {
+                for (iz, slot) in row.iter_mut().enumerate() {
+                    let at = [
+                        start_x + CELL_WIDTH * ix as i32,
+                        start_y + CELL_HEIGHT * iy as i32,
+                        start_z + CELL_WIDTH * iz as i32,
+                    ];
+                    *slot = self.corner(grid, argument, at);
+                }
+            }
+        }
+        let fx = f64::from(in_x) / f64::from(CELL_WIDTH);
+        let fy = f64::from(in_y) / f64::from(CELL_HEIGHT);
+        let fz = f64::from(in_z) / f64::from(CELL_WIDTH);
+        let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+        match self.how {
+            Interpolation::Cell => {
+                let low = lerp(
+                    fy,
+                    lerp(fx, c[0][0][0], c[1][0][0]),
+                    lerp(fx, c[0][1][0], c[1][1][0]),
+                );
+                let high = lerp(
+                    fy,
+                    lerp(fx, c[0][0][1], c[1][0][1]),
+                    lerp(fx, c[0][1][1], c[1][1][1]),
+                );
+                lerp(fz, low, high)
+            }
+            Interpolation::Stepwise => {
+                let xz00 = lerp(fy, c[0][0][0], c[0][1][0]);
+                let xz10 = lerp(fy, c[1][0][0], c[1][1][0]);
+                let xz01 = lerp(fy, c[0][0][1], c[0][1][1]);
+                let xz11 = lerp(fy, c[1][0][1], c[1][1][1]);
+                lerp(fz, lerp(fx, xz00, xz10), lerp(fx, xz01, xz11))
+            }
+        }
+    }
+
+    /// `NoiseChunk.FlatCache.compute`: the quart column's value inside the chunk's range.
+    fn flat_cache(&mut self, grid: &ChunkGrid, argument: usize, node: usize) -> f64 {
+        let [block_x, _, block_z] = self.position;
+        let (quart_x, quart_z) = (block_x >> 2, block_z >> 2);
+        let inside = (0..5).contains(&(quart_x - (grid.min_x >> 2)))
+            && (0..5).contains(&(quart_z - (grid.min_z >> 2)));
+        if !inside {
+            return self.node(argument);
+        }
+        if let Some(&cached) = grid.flats.borrow().get(&(node, quart_x, quart_z)) {
+            return cached;
+        }
+        let mut scratch = self.graph.scratch();
+        scratch.next_point();
+        let value = Eval {
+            graph: self.graph,
+            noises: self.noises,
+            blended: self.blended,
+            grid: self.grid,
+            how: self.how,
+            scratch: &mut scratch,
+            position: [quart_x << 2, 0, quart_z << 2],
+        }
+        .node(argument);
+        grid.flats
+            .borrow_mut()
+            .insert((node, quart_x, quart_z), value);
+        value
     }
 
     fn spline(&mut self, spline: &Spline) -> f32 {

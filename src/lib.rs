@@ -6,6 +6,7 @@
 //! each candidate stronghold.
 
 pub mod biome;
+pub mod carver;
 pub mod eye_scan;
 pub mod portal_scan;
 pub mod rng;
