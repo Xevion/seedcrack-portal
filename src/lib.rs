@@ -13,6 +13,7 @@ pub mod rng;
 pub mod scan_gpu;
 pub mod stronghold;
 pub mod stronghold_gen;
+pub mod structures;
 
 pub use biome::{ClimateSampler, stronghold_start_chunk, stronghold_start_chunks};
 pub use rng::{LegacyRandom, WorldgenRandom, Xoroshiro128PlusPlus};
