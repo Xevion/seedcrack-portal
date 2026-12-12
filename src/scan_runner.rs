@@ -1,5 +1,6 @@
 //! `scan` command: drives `portal_scan` over a range of low-48-bit seeds with checkpointing.
 
+use std::fmt::Debug;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu};
 
 const WORLD_SEEDS_PER_LOW48: u64 = 1 << 16;
+const DEFAULT_EYES: u32 = 12;
+const DEFAULT_OUTPUT: &str = "candidates.txt";
 const STRONGHOLDS_PER_WORLD: u64 = 128;
 
 #[derive(Debug, Snafu)]
@@ -42,6 +45,14 @@ pub enum ScanError {
     },
     #[snafu(display("cannot start the layout thread pool"))]
     ThreadPool { source: rayon::ThreadPoolBuildError },
+    #[snafu(display(
+        "{setting} is {requested} but the checkpoint was written with {saved}; omit it to resume as saved"
+    ))]
+    ResumeMismatch {
+        setting: &'static str,
+        saved: String,
+        requested: String,
+    },
     #[snafu(display("GPU scan failed"))]
     Gpu { source: GpuError },
 }
@@ -53,6 +64,28 @@ struct ScanCheckpoint {
     candidates: u64,
     #[serde(default)]
     shifted: u64,
+    /// Absent in checkpoints written before these were recorded.
+    #[serde(default)]
+    eyes: Option<u32>,
+    #[serde(default)]
+    output: Option<PathBuf>,
+}
+
+/// The setting to resume with: the requested one if given, else the saved one.
+fn resume_setting<T: PartialEq + Debug>(
+    setting: &'static str,
+    requested: Option<T>,
+    saved: Option<T>,
+) -> Result<Option<T>, ScanError> {
+    match (requested, saved) {
+        (Some(requested), Some(saved)) if requested != saved => scan_error::ResumeMismatch {
+            setting,
+            saved: format!("{saved:?}"),
+            requested: format!("{requested:?}"),
+        }
+        .fail(),
+        (requested, saved) => Ok(requested.or(saved)),
+    }
 }
 
 fn format_rate(per_sec: f64) -> String {
@@ -67,11 +100,13 @@ pub struct ScanOptions {
     pub start: u64,
     pub count: Option<u64>,
     pub threads: Option<usize>,
-    pub output: PathBuf,
+    /// `None` means the checkpoint's on resume, else the default.
+    pub output: Option<PathBuf>,
     pub checkpoint: PathBuf,
     pub resume: bool,
     pub force_cpu: bool,
-    pub eyes: u32,
+    /// `None` means the checkpoint's on resume, else the default.
+    pub eyes: Option<u32>,
     pub check_biome: bool,
 }
 
@@ -80,20 +115,17 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
         start,
         count,
         threads,
-        eyes,
         resume,
         force_cpu,
         check_biome,
         ..
     } = *options;
-    let output = options.output.as_path();
     let checkpoint_path = options.checkpoint.as_path();
     let space = 1u64 << LOW_BITS;
     if check_biome {
         StrongholdFinder::try_new(0).context(scan_error::BiomeData)?;
     }
-    let shifted_path = output.with_extension("shifted.txt");
-    let (mut next, end, mut total_candidates, mut total_shifted) = if resume {
+    let (mut next, end, mut total_candidates, mut total_shifted, eyes, output) = if resume {
         let text = fs::read_to_string(checkpoint_path).context(scan_error::ReadCheckpoint {
             path: checkpoint_path,
         })?;
@@ -101,11 +133,24 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
             serde_json::from_str(&text).context(scan_error::ParseCheckpoint {
                 path: checkpoint_path,
             })?;
-        (ck.next_low48, ck.end_low48, ck.candidates, ck.shifted)
+        let eyes = resume_setting("--eyes", options.eyes, ck.eyes)?;
+        let output = resume_setting("--output", options.output.clone(), ck.output)?;
+        (
+            ck.next_low48,
+            ck.end_low48,
+            ck.candidates,
+            ck.shifted,
+            eyes,
+            output,
+        )
     } else {
         let end = start.saturating_add(count.unwrap_or(space)).min(space);
-        (start, end, 0, 0)
+        (start, end, 0, 0, options.eyes, options.output.clone())
     };
+    let eyes = eyes.unwrap_or(DEFAULT_EYES);
+    let output = output.unwrap_or_else(|| PathBuf::from(DEFAULT_OUTPUT));
+    let output = output.as_path();
+    let shifted_path = output.with_extension("shifted.txt");
 
     let gpu = if force_cpu {
         None
@@ -201,6 +246,8 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
                 end_low48: end,
                 candidates: total_candidates,
                 shifted: total_shifted,
+                eyes: Some(eyes),
+                output: Some(output.to_owned()),
             };
             let json = serde_json::to_string(&ck).expect("checkpoint serializes");
             fs::write(checkpoint_path, json).context(scan_error::WriteCheckpoint {
@@ -309,4 +356,19 @@ fn append_shifted(path: &Path, shifted: &[Shifted], eyes: u32) -> Result<(), Sca
         })
         .collect();
     append_lines(path, &lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use assert2::assert;
+
+    use super::*;
+
+    #[test]
+    fn resume_takes_the_saved_setting_unless_contradicted() {
+        assert!(resume_setting("--eyes", None, Some(5)).unwrap() == Some(5));
+        assert!(resume_setting("--eyes", Some(5), Some(5)).unwrap() == Some(5));
+        assert!(resume_setting("--eyes", Some(12), None).unwrap() == Some(12));
+        assert!(let Err(ScanError::ResumeMismatch { .. }) = resume_setting("--eyes", Some(12), Some(5)));
+    }
 }

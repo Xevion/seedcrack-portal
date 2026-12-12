@@ -67,7 +67,7 @@ seedcrack-portal/
 # Scan low-48-bit seeds 0..1000 (each covers 65,536 world seeds x 128 strongholds)
 cargo run --release -- scan --start 0 --count 1000
 
-# Resume a scan; --cpu forces the CPU backend
+# Resume a scan with its saved --eyes and --output; --cpu forces the CPU backend
 cargo run --release -- scan --resume
 
 # Validation mode: require only the first 5 eyes so hits are common

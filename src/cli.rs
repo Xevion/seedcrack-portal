@@ -23,16 +23,17 @@ pub enum Command {
         start: u64,
 
         /// Number of low-48-bit seeds to scan (each covers 65,536 world seeds)
-        #[arg(short, long, value_parser = parse_count)]
+        #[arg(short, long, value_parser = parse_count, conflicts_with = "resume")]
         count: Option<u64>,
 
         /// Number of threads (default: all cores)
         #[arg(short = 'j', long)]
         threads: Option<usize>,
 
-        /// File that candidate world seeds are appended to
-        #[arg(short, long, default_value = "candidates.txt")]
-        output: PathBuf,
+        /// File that candidate world seeds are appended to [default: candidates.txt, or the
+        /// checkpoint's on --resume]
+        #[arg(short, long)]
+        output: Option<PathBuf>,
 
         /// Checkpoint file for resumable scans
         #[arg(long, default_value = "scan_checkpoint.json")]
@@ -46,9 +47,10 @@ pub enum Command {
         #[arg(long)]
         cpu: bool,
 
-        /// Require only the first N frames to have eyes (validation runs; 12 for a real search)
-        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..=12))]
-        eyes: u32,
+        /// Require only the first N frames to have eyes, for validation runs [default: 12, or the
+        /// checkpoint's on --resume]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=12))]
+        eyes: Option<u32>,
 
         /// Keep candidates whose stronghold the game moves off its ring position
         #[arg(long)]
