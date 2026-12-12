@@ -510,6 +510,7 @@ dependencies = [
  "assert2",
  "clap",
  "cudarc",
+ "flate2",
  "md-5",
  "rand",
  "rayon",

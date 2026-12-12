@@ -220,11 +220,11 @@ impl StructureData {
     }
 }
 
-fn stem(path: &str) -> String {
+pub(super) fn stem(path: &str) -> String {
     path.strip_suffix(".json").unwrap_or(path).to_owned()
 }
 
-fn parse_placement(value: &Value) -> Result<RandomSpread, DataError> {
+pub(super) fn parse_placement(value: &Value) -> Result<RandomSpread, DataError> {
     if value["type"].as_str().map(strip_namespace) != Some("random_spread") {
         return Err(malformed("the mineshaft placement is not random_spread"));
     }
@@ -258,7 +258,7 @@ fn parse_placement(value: &Value) -> Result<RandomSpread, DataError> {
     })
 }
 
-fn expand_tag(
+pub(super) fn expand_tag(
     tag: &str,
     tags: &HashMap<String, Value>,
     into: &mut HashSet<String>,

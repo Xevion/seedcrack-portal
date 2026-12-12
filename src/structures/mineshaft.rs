@@ -94,7 +94,7 @@ impl Placed {
                     },
             ),
             Self::Rail | Self::Cobweb | Self::WallTorch => BlockFlags::NONE,
-            Self::Spawner => BlockFlags(CUBE),
+            Self::Spawner => BlockFlags(CUBE | BlockFlags::FEATURES_CANNOT_REPLACE.0),
             Self::Chain => BlockFlags(PILLAR | BlockFlags::IRON_CHAIN.0),
         }
     }
@@ -597,7 +597,7 @@ pub fn is_structure_chunk(placement: &RandomSpread, world_seed: i64, x: i32, z: 
 }
 
 /// `LongOpenHashSet` as the game's chunk references use it, to reproduce its iteration order.
-struct LongSet {
+pub(super) struct LongSet {
     keys: Vec<i64>,
     mask: usize,
     max_fill: usize,
@@ -618,7 +618,7 @@ impl LongSet {
         ((n as f32 * Self::LOAD).ceil() as usize).min(n - 1)
     }
 
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let n = Self::array_size(16);
         Self {
             keys: vec![0; n + 1],
@@ -636,7 +636,7 @@ impl LongSet {
         (h ^ (((h as u64) >> 16) as i64)) as usize
     }
 
-    fn add(&mut self, key: i64) {
+    pub(super) fn add(&mut self, key: i64) {
         if key == 0 {
             if self.contains_zero {
                 return;
@@ -684,7 +684,7 @@ impl LongSet {
 
     /// The keys in the order the set's iterator returns them: zero first, then table slots
     /// from the top down.
-    fn iteration_order(&self) -> Vec<i64> {
+    pub(super) fn iteration_order(&self) -> Vec<i64> {
         let mut out = Vec::with_capacity(self.size);
         if self.contains_zero {
             out.push(0);
@@ -698,11 +698,11 @@ impl LongSet {
     }
 }
 
-fn chunk_key(x: i32, z: i32) -> i64 {
+pub(super) fn chunk_key(x: i32, z: i32) -> i64 {
     i64::from(x as u32) | (i64::from(z as u32) << 32)
 }
 
-fn chunk_from_key(key: i64) -> ChunkPos {
+pub(super) fn chunk_from_key(key: i64) -> ChunkPos {
     ChunkPos::new(key as i32, (key >> 32) as i32)
 }
 
@@ -1654,7 +1654,7 @@ mod tests {
         check!(Placed::Log { mesa: false }.flags().0 == 0x1FF0 | 1 << 15);
         check!(Placed::Fence { mesa: false }.flags().0 == 32 | 4096 | 65536);
         check!(Placed::Chain.flags().0 == 32 | 4096 | 1 << 20);
-        check!(Placed::Spawner.flags().0 == 0x1FE0);
+        check!(Placed::Spawner.flags().0 == 0x1FE0 | 1 << 21);
         check!(Placed::Cobweb.flags().0 == 0);
     }
 

@@ -5,7 +5,10 @@
 //! faces, the ocean-floor heightmap) comes from a caller-supplied [`Terrain`].
 
 pub mod data;
+pub mod jigsaw;
 pub mod mineshaft;
+mod nbt;
+pub mod trial_chambers;
 mod zoom;
 
 use std::ops::BitOr;
@@ -208,6 +211,8 @@ impl BlockFlags {
     pub const DARK_OAK_LOG: Self = Self(1 << 18);
     pub const DARK_OAK_FENCE: Self = Self(1 << 19);
     pub const IRON_CHAIN: Self = Self(1 << 20);
+    /// In the block tag `features_cannot_replace` (bedrock, spawners, chests, vaults, ...).
+    pub const FEATURES_CANNOT_REPLACE: Self = Self(1 << 21);
 
     pub const NONE: Self = Self(0);
 
