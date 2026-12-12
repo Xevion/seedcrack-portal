@@ -241,9 +241,188 @@ const WEIGHTS: [(Class, i32, i32); 11] = [
     (Class::PortalRoom, 20, 1),
 ];
 
+/// Lanes per block of [`BoxIndex`]; a multiple of the widest vector the compiler targets.
+const BLOCK_LANES: usize = 16;
+
+/// A query box in [`BoxIndex`] coordinates.
+#[derive(Clone, Copy)]
+struct IndexBox {
+    min_x: i16,
+    max_x: i16,
+    min_y: i16,
+    max_y: i16,
+    min_z: i16,
+    max_z: i16,
+}
+
+/// `BLOCK_LANES` piece boxes in struct-of-arrays form, so one overlap test covers all of them.
+#[derive(Clone, Copy)]
+struct BoxBlock {
+    min_x: [i16; BLOCK_LANES],
+    max_x: [i16; BLOCK_LANES],
+    min_y: [i16; BLOCK_LANES],
+    max_y: [i16; BLOCK_LANES],
+    min_z: [i16; BLOCK_LANES],
+    max_z: [i16; BLOCK_LANES],
+}
+
+/// Unused lanes hold an inverted box that overlaps nothing.
+const EMPTY_BLOCK: BoxBlock = BoxBlock {
+    min_x: [i16::MAX; BLOCK_LANES],
+    max_x: [i16::MIN; BLOCK_LANES],
+    min_y: [i16::MAX; BLOCK_LANES],
+    max_y: [i16::MIN; BLOCK_LANES],
+    min_z: [i16::MAX; BLOCK_LANES],
+    max_z: [i16::MIN; BLOCK_LANES],
+};
+
+impl BoxBlock {
+    #[inline]
+    fn lane_hit(&self, lane: usize, q: &IndexBox) -> bool {
+        self.max_x[lane] >= q.min_x
+            && self.min_x[lane] <= q.max_x
+            && self.max_z[lane] >= q.min_z
+            && self.min_z[lane] <= q.max_z
+            && self.max_y[lane] >= q.min_y
+            && self.min_y[lane] <= q.max_y
+    }
+
+    /// Branch-free over the lanes so the compiler vectorizes it.
+    #[inline]
+    fn any_hit(&self, q: &IndexBox) -> bool {
+        let mut hit = 0u8;
+        for lane in 0..BLOCK_LANES {
+            hit |= u8::from(self.max_x[lane] >= q.min_x)
+                & u8::from(self.min_x[lane] <= q.max_x)
+                & u8::from(self.max_z[lane] >= q.min_z)
+                & u8::from(self.min_z[lane] <= q.max_z)
+                & u8::from(self.max_y[lane] >= q.min_y)
+                & u8::from(self.min_y[lane] <= q.max_y);
+        }
+        hit != 0
+    }
+}
+
+/// The generated pieces' boxes, for finding which earlier piece a new box collides with.
+///
+/// Coordinates are relative to the start piece so they fit 16 bits (doors stay within
+/// `MAX_DISTANCE` of it); values are clamped, which cannot change an overlap between boxes that
+/// close to the start.
+struct BoxIndex {
+    blocks: Vec<BoxBlock>,
+    len: usize,
+    origin_x: i32,
+    origin_z: i32,
+}
+
+impl BoxIndex {
+    fn new() -> Self {
+        Self {
+            blocks: Vec::with_capacity(16),
+            len: 0,
+            origin_x: 0,
+            origin_z: 0,
+        }
+    }
+
+    fn reset(&mut self, origin_x: i32, origin_z: i32) {
+        self.blocks.clear();
+        self.len = 0;
+        self.origin_x = origin_x;
+        self.origin_z = origin_z;
+    }
+
+    #[inline]
+    fn narrow(value: i32) -> i16 {
+        value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+    }
+
+    #[inline]
+    fn query(&self, bb: &BoundingBox) -> IndexBox {
+        IndexBox {
+            min_x: Self::narrow(bb.min_x - self.origin_x),
+            max_x: Self::narrow(bb.max_x - self.origin_x),
+            min_y: Self::narrow(bb.min_y),
+            max_y: Self::narrow(bb.max_y),
+            min_z: Self::narrow(bb.min_z - self.origin_z),
+            max_z: Self::narrow(bb.max_z - self.origin_z),
+        }
+    }
+
+    fn push(&mut self, bb: &BoundingBox) {
+        let q = self.query(bb);
+        let lane = self.len % BLOCK_LANES;
+        if lane == 0 {
+            self.blocks.push(EMPTY_BLOCK);
+        }
+        let Some(block) = self.blocks.last_mut() else {
+            return;
+        };
+        block.min_x[lane] = q.min_x;
+        block.max_x[lane] = q.max_x;
+        block.min_y[lane] = q.min_y;
+        block.max_y[lane] = q.max_y;
+        block.min_z[lane] = q.min_z;
+        block.max_z[lane] = q.max_z;
+        self.len += 1;
+    }
+
+    /// Index of the first piece whose box overlaps `bb`.
+    #[inline]
+    fn first_collision(&self, bb: &BoundingBox) -> Option<usize> {
+        let q = self.query(bb);
+        let (n, block) = self
+            .blocks
+            .iter()
+            .enumerate()
+            .find(|(_, block)| block.any_hit(&q))?;
+        (0..BLOCK_LANES)
+            .find(|&lane| block.lane_hit(lane, &q))
+            .map(|lane| n * BLOCK_LANES + lane)
+    }
+
+    #[inline]
+    fn collides(&self, bb: &BoundingBox) -> bool {
+        let q = self.query(bb);
+        self.blocks.iter().any(|block| block.any_hit(&q))
+    }
+}
+
+/// Distinct box shapes among the pieces, see [`Class::shape`].
+const BOX_SHAPES: usize = 9;
+
+/// Whether a piece's box fits at the door being filled; pieces with equal shapes share the answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoxFit {
+    Unknown,
+    Blocked,
+    Full,
+    /// A library whose box had to be shortened to 6 high.
+    Short,
+}
+
+impl Class {
+    /// Index of the (offset, size) tuple of this class's box in [`Generator::create`].
+    fn shape(self) -> usize {
+        match self {
+            Self::Straight | Self::ChestCorridor => 0,
+            Self::PrisonHall => 1,
+            Self::LeftTurn | Self::RightTurn => 2,
+            Self::RoomCrossing => 3,
+            Self::StraightStairsDown => 4,
+            Self::StairsDown => 5,
+            Self::FiveCrossing => 6,
+            Self::Library => 7,
+            Self::PortalRoom => 8,
+        }
+    }
+}
+
 struct Generator {
     rng: LegacyRandom,
     pieces: Vec<Piece>,
+    boxes: BoxIndex,
+    box_fit: [BoxFit; BOX_SHAPES],
     pending: Vec<usize>,
     place_count: [i32; 11],
     current: Vec<usize>,
@@ -259,6 +438,8 @@ impl Generator {
         Self {
             rng: LegacyRandom::new(0),
             pieces: Vec::with_capacity(160),
+            boxes: BoxIndex::new(),
+            box_fit: [BoxFit::Unknown; BOX_SHAPES],
             pending: Vec::with_capacity(32),
             place_count: [0; 11],
             current: Vec::with_capacity(11),
@@ -283,7 +464,12 @@ impl Generator {
     }
 
     fn find_collision(&self, bb: &BoundingBox) -> Option<usize> {
-        self.pieces.iter().position(|p| p.bb.intersects(bb))
+        self.boxes.first_collision(bb)
+    }
+
+    fn add_piece(&mut self, piece: Piece) {
+        self.boxes.push(&piece.bb);
+        self.pieces.push(piece);
     }
 
     fn random_small_door(&mut self) -> SmallDoor {
@@ -333,15 +519,26 @@ impl Generator {
             Class::PortalRoom => (-4, -1, 0, 11, 8, 16),
         };
 
-        let mut bb = BoundingBox::orient(x, y, z, xo, yo, zo, w, h, d, dir);
-        let mut ok = self.is_ok_box(&bb);
-        if class == Class::Library && !ok {
-            bb = BoundingBox::orient(x, y, z, xo, yo, zo, w, 6, d, dir);
-            ok = self.is_ok_box(&bb);
+        // The boxes of one door never change until a piece is placed there, so a shape that was
+        // blocked or fitted for an earlier class is not tested again.
+        let shape = class.shape();
+        if self.box_fit[shape] == BoxFit::Unknown {
+            let full = BoundingBox::orient(x, y, z, xo, yo, zo, w, h, d, dir);
+            self.box_fit[shape] = if self.is_ok_box(&full) {
+                BoxFit::Full
+            } else if class == Class::Library
+                && self.is_ok_box(&BoundingBox::orient(x, y, z, xo, yo, zo, w, 6, d, dir))
+            {
+                BoxFit::Short
+            } else {
+                BoxFit::Blocked
+            };
         }
-        if !ok {
-            return None;
-        }
+        let bb = match self.box_fit[shape] {
+            BoxFit::Full => BoundingBox::orient(x, y, z, xo, yo, zo, w, h, d, dir),
+            BoxFit::Short => BoundingBox::orient(x, y, z, xo, yo, zo, w, 6, d, dir),
+            BoxFit::Blocked | BoxFit::Unknown => return None,
+        };
 
         let (kind, entry_door) = if class == Class::PortalRoom {
             (PieceKind::PortalRoom, SmallDoor::Opening)
@@ -385,7 +582,7 @@ impl Generator {
     }
 
     fn is_ok_box(&self, bb: &BoundingBox) -> bool {
-        bb.min_y > LOWEST_Y_POSITION && self.find_collision(bb).is_none()
+        bb.min_y > LOWEST_Y_POSITION && !self.boxes.collides(bb)
     }
 
     // StrongholdPieces.java: FillerCorridor.findPieceBox
@@ -412,6 +609,8 @@ impl Generator {
         dir: Direction,
         depth: i32,
     ) -> Option<Piece> {
+        self.box_fit = [BoxFit::Unknown; BOX_SHAPES];
+
         // updatePieceWeight
         let mut any_pending = false;
         let mut total_weight = 0;
@@ -480,7 +679,7 @@ impl Generator {
         }
         if let Some(piece) = self.generate_piece_from_small_door(x, y, z, dir, depth + 1) {
             self.pending.push(self.pieces.len());
-            self.pieces.push(piece);
+            self.add_piece(piece);
         }
     }
 
@@ -610,7 +809,8 @@ impl Generator {
         };
         self.start_min_x = x;
         self.start_min_z = z;
-        self.pieces.push(start);
+        self.boxes.reset(x, z);
+        self.add_piece(start);
         self.add_children(0);
 
         while !self.pending.is_empty() {
