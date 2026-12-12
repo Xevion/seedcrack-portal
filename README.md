@@ -95,7 +95,7 @@ What the tests pin down:
 
 - Probability a given portal has 12 eyes: 1 in 10^12. Only strongholds left at their ring position (about 12%, measured over 200 seeds) are reachable, and the draw offset is exact only when no earlier piece crosses the portal chunk (an upper bound otherwise), so expect roughly 10^13 portal checks per hit.
 - CPU: about 200M portal checks/s on 16 threads
-- GPU (GTX 1080 Ti): about 8G portal checks/s, bounded by the kernel; layout generation keeps about a third of the CPU busy
+- GPU (GTX 1080 Ti): about 8G portal checks/s, bounded by the kernel; layout generation needs about 2 CPU cores
 
 ### Why shifted strongholds are not scanned
 

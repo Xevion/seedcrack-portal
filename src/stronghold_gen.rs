@@ -423,6 +423,8 @@ struct Generator {
     pieces: Vec<Piece>,
     boxes: BoxIndex,
     box_fit: [BoxFit; BOX_SHAPES],
+    /// Stop once the portal room exists; the pieces are then not moved below sea level.
+    stop_at_portal_room: bool,
     pending: Vec<usize>,
     place_count: [i32; 11],
     current: Vec<usize>,
@@ -440,6 +442,7 @@ impl Generator {
             pieces: Vec::with_capacity(160),
             boxes: BoxIndex::new(),
             box_fit: [BoxFit::Unknown; BOX_SHAPES],
+            stop_at_portal_room: false,
             pending: Vec::with_capacity(32),
             place_count: [0; 11],
             current: Vec::with_capacity(11),
@@ -463,11 +466,19 @@ impl Generator {
         self.portal_room = None;
     }
 
+    /// True when generation stops at the portal room and it has been placed.
+    fn portal_room_reached(&self) -> bool {
+        self.stop_at_portal_room && self.portal_room.is_some()
+    }
+
     fn find_collision(&self, bb: &BoundingBox) -> Option<usize> {
         self.boxes.first_collision(bb)
     }
 
     fn add_piece(&mut self, piece: Piece) {
+        if self.stop_at_portal_room && piece.kind == PieceKind::PortalRoom {
+            self.portal_room = Some(self.pieces.len());
+        }
         self.boxes.push(&piece.bb);
         self.pieces.push(piece);
     }
@@ -813,13 +824,15 @@ impl Generator {
         self.add_piece(start);
         self.add_children(0);
 
-        while !self.pending.is_empty() {
+        while !self.pending.is_empty() && !self.portal_room_reached() {
             let j = self.rng.next_int_bounded(self.pending.len() as i32) as usize;
             let index = self.pending.remove(j);
             self.add_children(index);
         }
 
-        self.move_below_sea_level();
+        if !self.stop_at_portal_room {
+            self.move_below_sea_level();
+        }
         self.portal_room.is_some()
     }
 
@@ -853,6 +866,30 @@ pub fn generate_stronghold(world_seed: i64, chunk_x: i32, chunk_z: i32) -> Stron
         if generator.attempt(seed, chunk_x, chunk_z)
             && let Some(portal_room) = generator.portal_room
         {
+            return Stronghold {
+                pieces: generator.pieces,
+                portal_room,
+            };
+        }
+    }
+}
+
+/// The stronghold up to and including its portal room, without the final move below sea level.
+///
+/// Every piece after the portal room is dropped and the pieces keep their pre-shift y, so only
+/// x, z and the box spans are meaningful. That is all [`portal_eye_requirements`] reads, and it
+/// is a fraction of the work of [`generate_stronghold`] because the portal room is placed early.
+pub fn generate_stronghold_prefix(world_seed: i64, chunk_x: i32, chunk_z: i32) -> Stronghold {
+    let mut generator = Generator::new();
+    generator.stop_at_portal_room = true;
+    let mut attempt = 0i64;
+    loop {
+        let seed = calculate_large_feature_seed(world_seed.wrapping_add(attempt), chunk_x, chunk_z);
+        attempt += 1;
+        if generator.attempt(seed, chunk_x, chunk_z)
+            && let Some(portal_room) = generator.portal_room
+        {
+            generator.pieces.truncate(portal_room + 1);
             return Stronghold {
                 pieces: generator.pieces,
                 portal_room,

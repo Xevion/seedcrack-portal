@@ -1,6 +1,7 @@
 //! CUDA backend for the portal scan: one block checks a slice of the 65,536 upper-bit values
 //! of one stronghold layout.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cudarc::driver::{
@@ -12,7 +13,10 @@ use snafu::{ResultExt, Snafu};
 use crate::eye_scan::jump_requirements;
 use crate::portal_scan::Candidate;
 use crate::stronghold::generate_stronghold_positions;
-use crate::stronghold_gen::{generate_stronghold, portal_eye_requirements, portal_frame_positions};
+use crate::stronghold_gen::{
+    generate_stronghold, generate_stronghold_prefix, portal_eye_requirements,
+    portal_frame_positions,
+};
 
 const MAX_REQS_PER_JOB: usize = 4;
 const HIGH_VALUES: u32 = 1 << 16;
@@ -176,7 +180,19 @@ pub struct JobMeta {
     pub stronghold_index: usize,
     pub chunk_x: i32,
     pub chunk_z: i32,
-    pub frames: Vec<(i32, i32, i32)>,
+    pub eyes: u32,
+}
+
+impl JobMeta {
+    /// Block position of each required frame, in eye roll order.
+    ///
+    /// The batch only holds the layout up to the portal room, whose frame heights are not final
+    /// until the whole stronghold is generated, so a hit regenerates it.
+    pub fn frames(&self) -> Vec<(i32, i32, i32)> {
+        let stronghold = generate_stronghold(self.low48 as i64, self.chunk_x, self.chunk_z);
+        let all = portal_frame_positions(&stronghold.pieces[stronghold.portal_room]);
+        all[..self.eyes as usize].to_vec()
+    }
 }
 
 /// Layouts for a run of low-48-bit seeds, flattened for upload.
@@ -205,7 +221,7 @@ impl JobBatch {
         let required = ((1u32 << eyes) - 1) as u16;
         let seed = low48 as i64;
         for (index, pos) in generate_stronghold_positions(seed).into_iter().enumerate() {
-            let stronghold = generate_stronghold(seed, pos.x, pos.z);
+            let stronghold = generate_stronghold_prefix(seed, pos.x, pos.z);
             let mut reqs = portal_eye_requirements(&stronghold);
             for req in &mut reqs {
                 req.eye_mask &= required;
@@ -229,13 +245,12 @@ impl JobBatch {
             }
             self.req_start.push(self.req_mask.len() as u32);
             self.low48.push(low48);
-            let all = portal_frame_positions(&stronghold.pieces[stronghold.portal_room]);
             self.meta.push(JobMeta {
                 low48,
                 stronghold_index: index,
                 chunk_x: pos.x,
                 chunk_z: pos.z,
-                frames: (0..eyes as usize).map(|l| all[l]).collect(),
+                eyes,
             });
         }
     }
@@ -443,19 +458,33 @@ impl GpuScanner {
         }
         let jobs = stream.clone_dtoh(&hit_job).context(download)?;
         let highs = stream.clone_dtoh(&hit_high).context(download)?;
-        for i in 0..count {
-            let meta = &batch.meta[start + jobs[i] as usize];
-            let world_seed = ((u64::from(highs[i]) << 48) | meta.low48) as i64;
-            out.push(Candidate {
-                world_seed,
+        out.extend(hit_candidates(
+            &batch.meta[start..end],
+            &jobs[..count],
+            &highs[..count],
+        ));
+        Ok(())
+    }
+}
+
+/// Candidates for hits, given each hit's job index within `meta` and its upper 16 seed bits.
+///
+/// A job often hits many times, so its frames are generated once.
+fn hit_candidates(meta: &[JobMeta], jobs: &[u32], highs: &[u32]) -> Vec<Candidate> {
+    let mut frames: HashMap<u32, Vec<(i32, i32, i32)>> = HashMap::new();
+    jobs.iter()
+        .zip(highs)
+        .map(|(&job, &high)| {
+            let meta = &meta[job as usize];
+            Candidate {
+                world_seed: ((u64::from(high) << 48) | meta.low48) as i64,
                 stronghold_index: meta.stronghold_index,
                 chunk_x: meta.chunk_x,
                 chunk_z: meta.chunk_z,
-                frames: meta.frames.clone(),
-            });
-        }
-        Ok(())
-    }
+                frames: frames.entry(job).or_insert_with(|| meta.frames()).clone(),
+            }
+        })
+        .collect()
 }
 
 /// The end of the launch starting at job `start`, within both per-launch limits.

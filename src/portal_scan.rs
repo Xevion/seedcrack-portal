@@ -6,7 +6,10 @@
 
 use crate::eye_scan::PortalCheck;
 use crate::stronghold::generate_stronghold_positions;
-use crate::stronghold_gen::{generate_stronghold, portal_eye_requirements, portal_frame_positions};
+use crate::stronghold_gen::{
+    generate_stronghold, generate_stronghold_prefix, portal_eye_requirements,
+    portal_frame_positions,
+};
 
 /// A world seed predicted to give a stronghold portal with all 12 eyes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +37,7 @@ pub fn scan_low48_eyes(low48: u64, eyes: u32) -> Vec<Candidate> {
     let seed = low48 as i64;
     let mut found = Vec::new();
     for (index, pos) in generate_stronghold_positions(seed).into_iter().enumerate() {
-        let stronghold = generate_stronghold(seed, pos.x, pos.z);
+        let stronghold = generate_stronghold_prefix(seed, pos.x, pos.z);
         let mut reqs = portal_eye_requirements(&stronghold);
         for req in &mut reqs {
             req.eye_mask &= required;
@@ -44,6 +47,7 @@ pub fn scan_low48_eyes(low48: u64, eyes: u32) -> Vec<Candidate> {
         if hits.is_empty() {
             continue;
         }
+        let stronghold = generate_stronghold(seed, pos.x, pos.z);
         let all = portal_frame_positions(&stronghold.pieces[stronghold.portal_room]);
         let frames: Vec<_> = (0..eyes as usize).map(|l| all[l]).collect();
         found.extend(hits.into_iter().map(|world_seed| Candidate {
