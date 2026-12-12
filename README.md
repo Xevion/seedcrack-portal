@@ -12,20 +12,22 @@ P(all 12 eyes) = (0.1)^12 = 1 / 1,000,000,000,000
 
 That's **1 in 1 trillion** - astronomically rare.
 
-## The Solution
+## How the eyes are actually decided
 
-Brute-force search through Minecraft seeds by simulating the RNG chain without loading chunks:
+Verified against a real 1.21.11 server (`scripts/ground-truth/`) and the decompiled sources:
 
-```
-World Seed (64-bit) → Portal Seed (48-bit) → 12 Eye Checks
-```
+1. A stronghold's start chunk is a ring position nudged to a preferred biome (needs the full 64-bit world seed). Ring positions come from the low 48 bits only.
+2. The piece layout (which rooms exist, where the portal room is) is generated from `setLargeFeatureSeed(seed, startChunk)` on a Legacy 48-bit random. It depends only on the low 48 bits of the world seed and the start chunk.
+3. Each chunk is later decorated with a Xoroshiro `WorldgenRandom`: `setDecorationSeed(worldSeed, chunkMinX, chunkMinZ)`, then `setFeatureSeed(.., 19, 4)` for strongholds. Pieces intersecting the chunk run `postProcess` in list order, sharing that one stream. The portal room's 12 eye rolls are the 12 draws after whatever the earlier pieces consumed (`draw_offset`).
 
-Since generation is deterministic, we can check billions of seeds quickly.
+Because the layout (and therefore `draw_offset`) is independent of the upper 16 bits of the world seed, one layout is evaluated once and its eye requirement is then checked against all 65,536 values of the upper bits, using a GF(2) jump-ahead matrix instead of stepping the generator.
+
+An earlier version of this project assumed the eyes were the first 12 draws of the large-feature seed and searched a 2^48 "portal seed" space. That does not match the game, and that pipeline (`search`, `reverse`, `verify`, `bench`) has been removed. Any `found_seeds.txt` / `world_seeds.txt` it produced should be discarded.
 
 ## Setup
 
 ```bash
-# Generate Minecraft 1.21.4 decompiled sources (one-time)
+# Generate Minecraft 1.21.11 decompiled sources (one-time)
 just setup
 
 # Inspect Minecraft code
@@ -34,93 +36,66 @@ just mcjar grep "nextFloat" <file>
 just mcjar list "net/minecraft/world/level/levelgen/**"
 ```
 
-**Key Minecraft code** (read-only reference):
+**Key Minecraft code** (read-only reference, 1.21.11):
 
-- `StrongholdPieces.java` - Portal generation logic
-- `LegacyRandomSource.java` - Java LCG implementation
-- `XoroshiroRandomSource.java` - Modern RNG
-
-Portal eye generation:
-
-```java
-// StrongholdPieces.PortalRoom.postProcess()
-for (int l = 0; l < 12; l++) {
-    hasEye[l] = randomSource.nextFloat() > 0.9F;  // 10% chance
-}
-```
+- `ChunkGenerator.applyBiomeDecoration` - seeds the per-chunk random
+- `WorldgenRandom.java` - `setDecorationSeed`, `setFeatureSeed`, `setLargeFeatureSeed`
+- `StrongholdStructure.java` / `StrongholdPieces.java` - layout and `postProcess`
+- `ChunkGeneratorStructureState.java` - concentric ring positions
 
 ## Project Structure
 
 ```
 seedcrack-portal/
 ├── src/
-│   ├── rng/               # Modular RNG (legacy, xoroshiro, seed_upgrade)
-│   ├── cpu.rs             # Multi-threaded CPU backend
-│   ├── gpu.rs             # CUDA GPU backend
-│   ├── checkpoint.rs      # Save/resume support
-│   ├── progress.rs        # Progress display
-│   ├── parse.rs           # CLI argument parsing
-│   ├── searcher.rs        # Backend trait
-│   └── main.rs            # CLI orchestration
-├── tests/java/            # Java test vector generator
-├── scripts/mcjar.ts       # MC source inspection tool
-└── build.gradle           # MC source decompilation (reference only)
+│   ├── rng/               # Legacy LCG, Xoroshiro128++, WorldgenRandom
+│   ├── stronghold.rs      # Ring positions, setLargeFeatureSeed
+│   ├── biome/             # Overworld climate sampler and the stronghold biome search
+│   ├── stronghold_gen.rs  # Stronghold layout and per-chunk draw offsets
+│   ├── eye_scan.rs        # Jump-ahead eye check over the upper 16 seed bits (CPU)
+│   ├── scan_gpu.rs        # Same check as a CUDA kernel
+│   ├── portal_scan.rs     # Ties layout and eye check together
+│   └── scan_runner.rs     # `scan` command: ranges, checkpoints, output
+├── tests/data/stronghold_truth/   # Real strongholds recorded from a 1.21.11 server
+├── scripts/ground-truth/  # Server, region-file and candidate verification tooling
+└── scripts/mcjar.ts       # MC source inspection tool
 ```
 
 ## Usage
 
-**Search for valid portal seeds:**
-
 ```bash
-# CPU backend (multi-threaded)
-cargo run --release -- --cpu --start 0 --end 1000000
+# Scan low-48-bit seeds 0..1000 (each covers 65,536 world seeds x 128 strongholds)
+cargo run --release -- scan --start 0 --count 1000
 
-# GPU backend (CUDA, auto-detected if available)
-cargo run --release -- --gpu --start 0 --end 1000000
+# Resume a scan; --cpu forces the CPU backend
+cargo run --release -- scan --resume
 
-# Resume from checkpoint
-cargo run --release -- --resume
-
-# Benchmark performance
-cargo run --release -- bench
+# Validation mode: require only the first 5 eyes so hits are common
+cargo run --release -- scan --start 0 --count 4 --eyes 5
 ```
 
-**Find matching world seeds:**
-
-```bash
-# Lookup world seeds from found portal seeds
-cargo run --release -- lookup --input found_seeds.txt --output world_seeds.txt
-```
+The scan assumes each stronghold sits at its ring position. Every candidate is then checked in-process against the game's biome search (`biome::StrongholdFinder`): candidates at their real start chunk are appended to `candidates.txt`, moved ones go to `candidates.shifted.txt` with their real start. The check reads worldgen data from the local 1.21.11 jar (`MC_JAR`, default the loom cache; `--skip-biome-check` turns it off). `scripts/ground-truth/verify_candidates.py` confirms a candidate on a real server.
 
 ## Testing
 
 ```bash
-# Verify RNG matches Minecraft behavior
-cargo test
-
-# Regenerate test vectors (if needed)
-cd tests/java
-javac TestVectorGenerator.java && java TestVectorGenerator
+cargo nextest run
+cargo test --lib scan_gpu -- --ignored   # GPU vs CPU, needs CUDA
 ```
 
-Tests validate:
+What the tests pin down:
 
-- Java LCG state evolution
-- `nextInt(bound)` and `nextFloat()` correctness
-- Portal eye generation patterns
+- RNG primitives and `WorldgenRandom` against vectors from the real 1.21.11 classes (`tests/java/WorldgenReference.java`)
+- The stronghold generator against 30 real strongholds: every piece, bounding box and orientation
+- Predicted eye rolls against the recorded frames of those strongholds
+- Start chunks after the biome search against all 30 recorded strongholds, exactly
+- The known 12-eye seed `-4009611042014201934` is recovered from its layout
 
 ## Performance
 
-**Portal Seed Search:**
-- Portal seed search space: 2^48 (~281 trillion)
-- Expected valid portal seeds: ~281 (1 in 1 trillion)
-- CPU: ~2.1 billion portal seeds/sec → ~1.6 days
-- GPU: ~14.6 billion portal seeds/sec → ~5.6 hours
-
-**World Seed Lookup:**
-- World seed search space: 2^64 (~18 quintillion)
-- Expected matching world seeds: ~144k (each world seed has 128 strongholds)
-- Each matching world seed contains ≥1 valid portal
+- Probability a given portal has 12 eyes: 1 in 10^12. Only strongholds left at their ring position (about 12%, measured over 200 seeds) are reachable, and the draw offset is exact only when no earlier piece crosses the portal chunk (an upper bound otherwise), so expect roughly 10^13 portal checks per hit.
+- CPU: about 200M portal checks/s on 16 threads
+- GPU (GTX 1080 Ti): about 5G portal checks/s, bounded by CPU layout generation
 
 ## References
 

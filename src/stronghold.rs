@@ -106,17 +106,6 @@ pub fn calculate_large_feature_seed(world_seed: i64, chunk_x: i32, chunk_z: i32)
     ((chunk_x as i64).wrapping_mul(m) ^ (chunk_z as i64).wrapping_mul(n)) ^ world_seed
 }
 
-/// Derive the portal seed from world seed and stronghold chunk position.
-/// 
-/// This is the 48-bit seed used to initialize the XoroshiroRandomSource
-/// which performs the 12 portal eye checks.
-/// 
-/// Derivation: world_seed + chunk_pos -> portal_seed (via large_feature_seed)
-#[inline]
-pub fn derive_portal_seed(world_seed: i64, chunk_x: i32, chunk_z: i32) -> i64 {
-    calculate_large_feature_seed(world_seed, chunk_x, chunk_z)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

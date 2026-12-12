@@ -1,0 +1,377 @@
+//! CUDA backend for the portal scan: one block checks a slice of the 65,536 upper-bit values
+//! of one stronghold layout.
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaModule, LaunchConfig, PushKernelArg};
+
+use crate::eye_scan::jump_requirements;
+use crate::portal_scan::Candidate;
+use crate::stronghold::generate_stronghold_positions;
+use crate::stronghold_gen::{generate_stronghold, portal_eye_requirements, portal_frame_positions};
+
+const MAX_REQS_PER_JOB: usize = 4;
+const HIGH_VALUES: u32 = 1 << 16;
+const VALUES_PER_BLOCK: u32 = 4096;
+const THREADS_PER_BLOCK: u32 = 256;
+const MAX_HITS: u32 = 1 << 16;
+const MAX_JOBS_PER_LAUNCH: usize = 65_535;
+
+const SCAN_KERNEL: &str = r#"
+typedef unsigned long long u64;
+typedef unsigned int u32;
+
+__device__ __forceinline__ u64 rotl(u64 x, int k) { return (x << k) | (x >> (64 - k)); }
+
+__device__ __forceinline__ u64 mix13(u64 z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// RandomSupport.upgradeSeedTo128bit
+__device__ __forceinline__ void seeded(u64 seed, u64& s0, u64& s1) {
+    u64 lo = seed ^ 0x6A09E667F3BCC909ULL;
+    u64 hi = lo + 0x9E3779B97F4A7C15ULL;
+    s0 = mix13(lo);
+    s1 = mix13(hi);
+    if ((s0 | s1) == 0ULL) {
+        s0 = 0x9E3779B97F4A7C15ULL;
+        s1 = 0x6A09E667F3BCC909ULL;
+    }
+}
+
+// Xoroshiro128++ step; returns the output
+__device__ __forceinline__ u64 step(u64& s0, u64& s1) {
+    u64 out = rotl(s0 + s1, 17) + s0;
+    u64 t = s1 ^ s0;
+    s0 = rotl(s0, 49) ^ t ^ (t << 21);
+    s1 = rotl(t, 28);
+    return out;
+}
+
+// WorldgenRandom.nextLong: two next(32) words, the low one sign-extended
+__device__ __forceinline__ long long worldgen_long(u64& s0, u64& s1) {
+    long long hi = (long long)(int)(u32)(step(s0, s1) >> 32);
+    long long lo = (long long)(int)(u32)(step(s0, s1) >> 32);
+    return (long long)((u64)hi << 32) + lo;
+}
+
+extern "C" __global__ void scan_kernel(
+    const u64* job_low48,
+    const u32* job_req_start,
+    const int* req_block_x,
+    const int* req_block_z,
+    const u32* req_mask,
+    const u64* req_cols,
+    u32* hit_count,
+    u32* hit_job,
+    u32* hit_high,
+    u32 max_hits,
+    u32 values_per_block)
+{
+    extern __shared__ u64 tables[];  // [req][nibble 32][entry 16][word 2]
+
+    const u32 job = blockIdx.y;
+    const u64 low48 = job_low48[job];
+    const u32 first_req = job_req_start[job];
+    const u32 nreq = job_req_start[job + 1] - first_req;
+
+    for (u32 i = threadIdx.x; i < nreq * 32; i += blockDim.x) {
+        const u32 r = i >> 5;
+        const u32 nib = i & 31;
+        const u64* cols = req_cols + (u64)(first_req + r) * 256;
+        u64* table = tables + (u64)i * 32;
+        table[0] = 0; table[1] = 0;
+        for (int v = 1; v < 16; v++) {
+            const int prev = v & (v - 1);
+            const int bit = nib * 4 + (__ffs(v) - 1);
+            table[v * 2] = table[prev * 2] ^ cols[bit * 2];
+            table[v * 2 + 1] = table[prev * 2 + 1] ^ cols[bit * 2 + 1];
+        }
+    }
+    __syncthreads();
+
+    const u32 begin = blockIdx.x * values_per_block;
+    for (u32 h = begin + threadIdx.x; h < begin + values_per_block; h += blockDim.x) {
+        const long long seed = (long long)(((u64)h << 48) | low48);
+        u64 s0, s1;
+        seeded((u64)seed, s0, s1);
+        const long long m = worldgen_long(s0, s1) | 1LL;
+        const long long n = worldgen_long(s0, s1) | 1LL;
+
+        bool ok = true;
+        for (u32 r = 0; r < nreq && ok; r++) {
+            const long long decoration =
+                ((long long)req_block_x[first_req + r] * m + (long long)req_block_z[first_req + r] * n) ^ seed;
+            const long long feature = decoration + 19LL + 40000LL;
+            u64 a, b;
+            seeded((u64)feature, a, b);
+
+            const u64* table = tables + (u64)r * 32 * 32;
+            u64 v0 = 0, v1 = 0;
+            #pragma unroll
+            for (int nib = 0; nib < 16; nib++) {
+                const u32 idx = (u32)((a >> (nib * 4)) & 15ULL);
+                v0 ^= table[(nib * 16 + idx) * 2];
+                v1 ^= table[(nib * 16 + idx) * 2 + 1];
+            }
+            #pragma unroll
+            for (int nib = 0; nib < 16; nib++) {
+                const u32 idx = (u32)((b >> (nib * 4)) & 15ULL);
+                v0 ^= table[((16 + nib) * 16 + idx) * 2];
+                v1 ^= table[((16 + nib) * 16 + idx) * 2 + 1];
+            }
+            a = v0; b = v1;
+
+            const u32 mask = req_mask[first_req + r];
+            const int last = 31 - __clz(mask);
+            for (int l = 0; l <= last; l++) {
+                const u64 out = step(a, b);
+                if (((mask >> l) & 1u) && ((float)(out >> 40) * 5.9604645E-8f) <= 0.9f) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        if (ok) {
+            const u32 idx = atomicAdd(hit_count, 1u);
+            if (idx < max_hits) {
+                hit_job[idx] = job;
+                hit_high[idx] = h;
+            }
+        }
+    }
+}
+"#;
+
+/// One stronghold layout's eye requirements, plus what is needed to report a hit.
+pub struct JobMeta {
+    pub low48: u64,
+    pub stronghold_index: usize,
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub frames: Vec<(i32, i32, i32)>,
+}
+
+/// Layouts for a run of low-48-bit seeds, flattened for upload.
+#[derive(Default)]
+pub struct JobBatch {
+    pub meta: Vec<JobMeta>,
+    low48: Vec<u64>,
+    req_start: Vec<u32>,
+    req_block_x: Vec<i32>,
+    req_block_z: Vec<i32>,
+    req_mask: Vec<u32>,
+    req_cols: Vec<u64>,
+}
+
+impl JobBatch {
+    pub fn len(&self) -> usize {
+        self.meta.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.meta.is_empty()
+    }
+
+    /// Layouts of every stronghold of one low-48-bit seed, requiring the first `eyes` frames.
+    pub fn push_low48(&mut self, low48: u64, eyes: u32) {
+        let required = ((1u32 << eyes) - 1) as u16;
+        let seed = low48 as i64;
+        for (index, pos) in generate_stronghold_positions(seed).into_iter().enumerate() {
+            let stronghold = generate_stronghold(seed, pos.x, pos.z);
+            let mut reqs = portal_eye_requirements(&stronghold);
+            for req in &mut reqs {
+                req.eye_mask &= required;
+            }
+            let jumps = jump_requirements(&reqs);
+            if jumps.is_empty() {
+                continue;
+            }
+            assert!(
+                jumps.len() <= MAX_REQS_PER_JOB,
+                "portal room spans more than 4 chunks"
+            );
+            if self.req_start.is_empty() {
+                self.req_start.push(0);
+            }
+            for r in &jumps {
+                self.req_block_x.push(r.block_x);
+                self.req_block_z.push(r.block_z);
+                self.req_mask.push(r.eye_mask as u32);
+                self.req_cols.extend(r.jump.words());
+            }
+            self.req_start.push(self.req_mask.len() as u32);
+            self.low48.push(low48);
+            let all = portal_frame_positions(&stronghold.pieces[stronghold.portal_room]);
+            self.meta.push(JobMeta {
+                low48,
+                stronghold_index: index,
+                chunk_x: pos.x,
+                chunk_z: pos.z,
+                frames: (0..eyes as usize).map(|l| all[l]).collect(),
+            });
+        }
+    }
+
+    pub fn merge(&mut self, other: JobBatch) {
+        if other.is_empty() {
+            return;
+        }
+        if self.req_start.is_empty() {
+            self.req_start.push(0);
+        }
+        let base = self.req_mask.len() as u32;
+        self.req_start
+            .extend(other.req_start.iter().skip(1).map(|s| s + base));
+        self.low48.extend(other.low48);
+        self.req_block_x.extend(other.req_block_x);
+        self.req_block_z.extend(other.req_block_z);
+        self.req_mask.extend(other.req_mask);
+        self.req_cols.extend(other.req_cols);
+        self.meta.extend(other.meta);
+    }
+}
+
+pub struct GpuScanner {
+    ctx: Arc<CudaContext>,
+    module: Arc<CudaModule>,
+}
+
+impl GpuScanner {
+    pub fn new() -> Result<Self, String> {
+        let ctx = CudaContext::new(0).map_err(|e| format!("Failed to initialize CUDA: {e}"))?;
+        let ptx = cudarc::nvrtc::compile_ptx(SCAN_KERNEL)
+            .map_err(|e| format!("Failed to compile CUDA kernel: {e}"))?;
+        let module = ctx
+            .load_module(ptx)
+            .map_err(|e| format!("Failed to load PTX module: {e}"))?;
+        Ok(Self { ctx, module })
+    }
+
+    pub fn is_available() -> bool {
+        CudaContext::new(0).is_ok()
+    }
+
+    /// Candidates for every layout in the batch (at most 65,536 hits per launch are kept).
+    pub fn scan(&self, batch: &JobBatch) -> Result<Vec<Candidate>, String> {
+        let mut out = Vec::new();
+        for start in (0..batch.len()).step_by(MAX_JOBS_PER_LAUNCH) {
+            let end = (start + MAX_JOBS_PER_LAUNCH).min(batch.len());
+            self.scan_range(batch, start, end, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn scan_range(
+        &self,
+        batch: &JobBatch,
+        start: usize,
+        end: usize,
+        out: &mut Vec<Candidate>,
+    ) -> Result<(), String> {
+        let stream = self.ctx.default_stream();
+        let req_lo = batch.req_start[start] as usize;
+        let req_hi = batch.req_start[end] as usize;
+        let starts: Vec<u32> = batch.req_start[start..=end]
+            .iter()
+            .map(|s| s - req_lo as u32)
+            .collect();
+
+        let d = |e: cudarc::driver::DriverError| format!("CUDA error: {e}");
+        let low48 = stream.clone_htod(&batch.low48[start..end]).map_err(d)?;
+        let req_start = stream.clone_htod(&starts).map_err(d)?;
+        let block_x = stream
+            .clone_htod(&batch.req_block_x[req_lo..req_hi])
+            .map_err(d)?;
+        let block_z = stream
+            .clone_htod(&batch.req_block_z[req_lo..req_hi])
+            .map_err(d)?;
+        let mask = stream
+            .clone_htod(&batch.req_mask[req_lo..req_hi])
+            .map_err(d)?;
+        let cols = stream
+            .clone_htod(&batch.req_cols[req_lo * 256..req_hi * 256])
+            .map_err(d)?;
+        let mut hit_count = stream.alloc_zeros::<u32>(1).map_err(d)?;
+        let mut hit_job = stream.alloc_zeros::<u32>(MAX_HITS as usize).map_err(d)?;
+        let mut hit_high = stream.alloc_zeros::<u32>(MAX_HITS as usize).map_err(d)?;
+
+        let kernel = self
+            .module
+            .load_function("scan_kernel")
+            .map_err(|e| format!("Failed to load kernel: {e}"))?;
+        let config = LaunchConfig {
+            grid_dim: (HIGH_VALUES / VALUES_PER_BLOCK, (end - start) as u32, 1),
+            block_dim: (THREADS_PER_BLOCK, 1, 1),
+            shared_mem_bytes: (MAX_REQS_PER_JOB * 32 * 16 * 2 * 8) as u32,
+        };
+        let (max_hits, per_block) = (MAX_HITS, VALUES_PER_BLOCK);
+        unsafe {
+            stream
+                .launch_builder(&kernel)
+                .arg(&low48)
+                .arg(&req_start)
+                .arg(&block_x)
+                .arg(&block_z)
+                .arg(&mask)
+                .arg(&cols)
+                .arg(&mut hit_count)
+                .arg(&mut hit_job)
+                .arg(&mut hit_high)
+                .arg(&max_hits)
+                .arg(&per_block)
+                .launch(config)
+                .map_err(|e| format!("Failed to launch kernel: {e}"))?;
+        }
+
+        let count = stream.clone_dtoh(&hit_count).map_err(d)?[0].min(MAX_HITS) as usize;
+        if count == 0 {
+            return Ok(());
+        }
+        let jobs = stream.clone_dtoh(&hit_job).map_err(d)?;
+        let highs = stream.clone_dtoh(&hit_high).map_err(d)?;
+        for i in 0..count {
+            let meta = &batch.meta[start + jobs[i] as usize];
+            let world_seed = ((u64::from(highs[i]) << 48) | meta.low48) as i64;
+            out.push(Candidate {
+                world_seed,
+                stronghold_index: meta.stronghold_index,
+                chunk_x: meta.chunk_x,
+                chunk_z: meta.chunk_z,
+                frames: meta.frames.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::portal_scan::scan_low48_eyes;
+
+    fn sorted(mut v: Vec<Candidate>) -> Vec<(i64, usize)> {
+        v.sort_by_key(|c| (c.world_seed, c.stronghold_index));
+        v.into_iter()
+            .map(|c| (c.world_seed, c.stronghold_index))
+            .collect()
+    }
+
+    #[test]
+    #[ignore] // needs a CUDA device
+    fn gpu_matches_cpu_on_relaxed_scan() {
+        let scanner = GpuScanner::new().expect("CUDA device");
+        let mut batch = JobBatch::default();
+        let mut cpu = Vec::new();
+        for low48 in 0..6 {
+            batch.push_low48(low48, 5);
+            cpu.extend(scan_low48_eyes(low48, 5));
+        }
+        let gpu = scanner.scan(&batch).unwrap();
+        assert!(!cpu.is_empty());
+        assert_eq!(sorted(gpu), sorted(cpu));
+    }
+}

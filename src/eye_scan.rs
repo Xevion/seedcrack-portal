@@ -1,0 +1,298 @@
+//! Fast evaluation of a portal's eye requirements across many world seeds.
+//!
+//! A portal room's eyes are draws `offset..offset + 12` of a Xoroshiro stream seeded from
+//! the world seed, the chunk, and the structure slot. The offset is fixed by the stronghold
+//! layout, which depends only on the low 48 bits of the world seed. So the offset is computed
+//! once per layout and then reused for every value of the upper 16 bits.
+//!
+//! The Xoroshiro128 state update is linear over GF(2), so skipping `offset` draws is a
+//! 128x128 bit-matrix product instead of `offset` steps.
+
+use std::sync::OnceLock;
+
+use crate::rng::upgrade_seed_to_128bit;
+use crate::stronghold_gen::ChunkEyeReq;
+
+const STRONGHOLD_STRUCTURE_INDEX: i64 = 19;
+const STRONGHOLD_STEP: i64 = 4;
+const FLOAT_SCALE: f32 = 5.960_464_5E-8;
+
+#[inline(always)]
+fn step(s0: u64, s1: u64) -> (u64, u64, u64) {
+    let out = s0.wrapping_add(s1).rotate_left(17).wrapping_add(s0);
+    let t = s1 ^ s0;
+    (out, s0.rotate_left(49) ^ t ^ (t << 21), t.rotate_left(28))
+}
+
+#[inline(always)]
+fn transition(v: u128) -> u128 {
+    let (_, a, b) = step(v as u64, (v >> 64) as u64);
+    a as u128 | (b as u128) << 64
+}
+
+/// Seeds a Xoroshiro stream from a 64-bit seed (`RandomSupport.upgradeSeedTo128bit`).
+#[inline(always)]
+fn seeded(seed: i64) -> (u64, u64) {
+    let (lo, hi) = upgrade_seed_to_128bit(seed);
+    let (lo, hi) = (lo as u64, hi as u64);
+    if lo | hi == 0 {
+        (0x9E37_79B9_7F4A_7C15, 0x6A09_E667_F3BC_C909)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// `WorldgenRandom.nextLong`: two `next(32)` words, the low one sign-extended.
+#[inline(always)]
+fn worldgen_long(s0: &mut u64, s1: &mut u64) -> i64 {
+    let (a, n0, n1) = step(*s0, *s1);
+    let (b, m0, m1) = step(n0, n1);
+    *s0 = m0;
+    *s1 = m1;
+    (((a >> 32) as u32 as i32 as i64) << 32).wrapping_add((b >> 32) as u32 as i32 as i64)
+}
+
+/// A 128x128 bit matrix over GF(2), stored as the image of each basis bit.
+#[derive(Clone)]
+pub struct Jump {
+    cols: [u128; 128],
+}
+
+impl Jump {
+    fn identity() -> Self {
+        let mut cols = [0u128; 128];
+        for (j, c) in cols.iter_mut().enumerate() {
+            *c = 1u128 << j;
+        }
+        Self { cols }
+    }
+
+    #[inline(always)]
+    pub fn apply(&self, mut v: u128) -> u128 {
+        let mut out = 0u128;
+        while v != 0 {
+            out ^= self.cols[v.trailing_zeros() as usize];
+            v &= v - 1;
+        }
+        out
+    }
+
+    /// `self` applied after `first`.
+    fn after(&self, first: &Jump) -> Jump {
+        let mut cols = [0u128; 128];
+        for (c, f) in cols.iter_mut().zip(first.cols.iter()) {
+            *c = self.apply(*f);
+        }
+        Jump { cols }
+    }
+
+    /// The matrix for `draws` consecutive state transitions.
+    pub fn for_draws(draws: u32) -> Self {
+        assert!(draws < 1 << POWER_COUNT, "draw offset {draws} out of range");
+        let powers = powers();
+        let mut cols = [0u128; 128];
+        for (j, c) in cols.iter_mut().enumerate() {
+            let mut v = 1u128 << j;
+            for (k, table) in powers.iter().enumerate() {
+                if draws >> k & 1 == 1 {
+                    v = table.apply(v);
+                }
+            }
+            *c = v;
+        }
+        Self { cols }
+    }
+
+    /// Image of each state bit, as `(low, high)` words ready for upload to a GPU.
+    pub fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.cols
+            .iter()
+            .flat_map(|c| [*c as u64, (*c >> 64) as u64])
+    }
+}
+
+const POWER_COUNT: u32 = 20;
+
+/// Transition matrices for 1, 2, 4, ... 2^19 draws.
+fn powers() -> &'static [JumpTable] {
+    static POWERS: OnceLock<Vec<JumpTable>> = OnceLock::new();
+    POWERS.get_or_init(|| {
+        let mut base = Jump::identity();
+        for (j, c) in base.cols.iter_mut().enumerate() {
+            *c = transition(1u128 << j);
+        }
+        let mut tables = Vec::new();
+        for _ in 0..POWER_COUNT {
+            tables.push(JumpTable::new(&base));
+            base = base.after(&base);
+        }
+        tables
+    })
+}
+
+/// A [`Jump`] expanded into nibble lookup tables: applying it is 32 loads and XORs.
+struct JumpTable {
+    nibbles: Box<[[u128; 16]; 32]>,
+}
+
+impl JumpTable {
+    fn new(jump: &Jump) -> Self {
+        let mut nibbles = Box::new([[0u128; 16]; 32]);
+        for (n, table) in nibbles.iter_mut().enumerate() {
+            for v in 1..16usize {
+                let low = v & (v - 1);
+                table[v] = table[low] ^ jump.cols[n * 4 + v.trailing_zeros() as usize];
+            }
+        }
+        Self { nibbles }
+    }
+
+    #[inline(always)]
+    fn apply(&self, v: u128) -> u128 {
+        let mut out = 0u128;
+        for (n, table) in self.nibbles.iter().enumerate() {
+            out ^= table[(v >> (n * 4)) as usize & 15];
+        }
+        out
+    }
+}
+
+/// One chunk's eye requirement in the form a GPU kernel consumes.
+pub struct JumpReq {
+    pub block_x: i32,
+    pub block_z: i32,
+    pub eye_mask: u16,
+    pub jump: Jump,
+}
+
+/// The requirements that constrain a world seed, with their jump matrices.
+pub fn jump_requirements(reqs: &[ChunkEyeReq]) -> Vec<JumpReq> {
+    reqs.iter()
+        .filter(|r| r.eye_mask != 0)
+        .map(|r| JumpReq {
+            block_x: r.chunk_x * 16,
+            block_z: r.chunk_z * 16,
+            eye_mask: r.eye_mask,
+            jump: Jump::for_draws(r.draw_offset),
+        })
+        .collect()
+}
+
+/// Eye requirements of one portal with their skip-ahead tables precomputed.
+pub struct PortalCheck {
+    chunks: Vec<(i32, i32, u16, JumpTable)>,
+}
+
+impl PortalCheck {
+    /// Chunks holding none of the frames impose no requirement and are skipped.
+    pub fn new(reqs: &[ChunkEyeReq]) -> Self {
+        let chunks = jump_requirements(reqs)
+            .into_iter()
+            .map(|r| (r.block_x, r.block_z, r.eye_mask, JumpTable::new(&r.jump)))
+            .collect();
+        Self { chunks }
+    }
+
+    /// True if every required frame has an eye for this world seed.
+    #[inline]
+    pub fn all_eyes(&self, world_seed: i64) -> bool {
+        let (mut s0, mut s1) = seeded(world_seed);
+        let m = worldgen_long(&mut s0, &mut s1) | 1;
+        let n = worldgen_long(&mut s0, &mut s1) | 1;
+        for (block_x, block_z, mask, jump) in &self.chunks {
+            let decoration = (*block_x as i64)
+                .wrapping_mul(m)
+                .wrapping_add((*block_z as i64).wrapping_mul(n))
+                ^ world_seed;
+            let feature = decoration
+                .wrapping_add(STRONGHOLD_STRUCTURE_INDEX)
+                .wrapping_add(10000 * STRONGHOLD_STEP);
+            let (a, b) = seeded(feature);
+            let v = jump.apply(a as u128 | (b as u128) << 64);
+            let (mut a, mut b) = (v as u64, (v >> 64) as u64);
+            let last = 15 - mask.leading_zeros();
+            for l in 0..=last {
+                let (out, na, nb) = step(a, b);
+                a = na;
+                b = nb;
+                if mask >> l & 1 == 1 && ((out >> 40) as i64 as f32) * FLOAT_SCALE <= 0.9 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// World seeds `(high << 48) | low48` for which every required frame has an eye.
+    pub fn scan_high_bits(&self, low48: u64) -> Vec<i64> {
+        (0..=0xFFFFu64)
+            .map(|high| ((high << 48) | low48) as i64)
+            .filter(|&seed| self.all_eyes(seed))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::WorldgenRandom;
+
+    const KNOWN_SEED: i64 = -4009611042014201934;
+
+    fn known_portal() -> PortalCheck {
+        PortalCheck::new(&[ChunkEyeReq {
+            chunk_x: 102,
+            chunk_z: 68,
+            draw_offset: 760,
+            eye_mask: 0xFFF,
+        }])
+    }
+
+    #[test]
+    fn jump_matches_stepping() {
+        for draws in [0u32, 1, 2, 3, 17, 760, 4095, 10_000] {
+            let (mut a, mut b) = seeded(123456789);
+            let start = a as u128 | (b as u128) << 64;
+            for _ in 0..draws {
+                (_, a, b) = step(a, b);
+            }
+            let jumped = Jump::for_draws(draws).apply(start);
+            assert_eq!(jumped, a as u128 | (b as u128) << 64, "draws={draws}");
+        }
+    }
+
+    #[test]
+    fn known_twelve_eye_seed_passes_and_neighbors_fail() {
+        let check = known_portal();
+        assert!(check.all_eyes(KNOWN_SEED));
+        assert!(!check.all_eyes(KNOWN_SEED ^ 1));
+        assert!(!check.all_eyes(KNOWN_SEED.wrapping_add(1 << 48)));
+    }
+
+    #[test]
+    fn matches_reference_worldgen_random() {
+        let (cx, cz, offset) = (7, -3, 41u32);
+        let check = PortalCheck::new(&[ChunkEyeReq {
+            chunk_x: cx,
+            chunk_z: cz,
+            draw_offset: offset,
+            eye_mask: 0b11,
+        }]);
+        for seed in (0..4000i64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64)) {
+            let mut rng = WorldgenRandom::new(0);
+            let dec = rng.set_decoration_seed(seed, cx * 16, cz * 16);
+            rng.set_feature_seed(dec, 19, 4);
+            for _ in 0..offset {
+                rng.next_float();
+            }
+            let expected = rng.next_float() > 0.9 && rng.next_float() > 0.9;
+            assert_eq!(check.all_eyes(seed), expected, "seed={seed}");
+        }
+    }
+
+    #[test]
+    fn scan_finds_known_seed_among_all_high_bits() {
+        let hits = known_portal().scan_high_bits(KNOWN_SEED as u64 & 0xFFFF_FFFF_FFFF);
+        assert_eq!(hits, vec![KNOWN_SEED]);
+    }
+}
