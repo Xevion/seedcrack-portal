@@ -169,6 +169,7 @@ public class StrongholdDrawOracle {
         String mineshaftOut = null;
         boolean mineshaftDetail = false;
         int surveyStarts = 0;
+        int jigsawStarts = 0;
         boolean carveDetail = false;
         boolean fullMasks = false;
         boolean noiseDetail = false;
@@ -195,6 +196,9 @@ public class StrongholdDrawOracle {
                 case "--mineshaft-survey" -> surveyStarts = Integer.parseInt(args[++i]);
                 case "--survey-radius" -> surveyRadius = Integer.parseInt(args[++i]);
                 case "--survey-mesa" -> surveyMesaOnly = true;
+                case "--jigsaw-survey" -> jigsawStarts = Integer.parseInt(args[++i]);
+                case "--jigsaw-structure" -> jigsawStructure = args[++i];
+                case "--jigsaw-near" -> jigsawNear = Integer.parseInt(args[++i]);
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
@@ -209,6 +213,20 @@ public class StrongholdDrawOracle {
             MineshaftHooks.out = new PrintWriter(Files.newBufferedWriter(Paths.get(mineshaftOut)));
             MineshaftHooks.portalMode = mineshaftDetail;
             MineshaftHooks.survey = surveyStarts > 0;
+        }
+        if (jigsawStarts > 0) {
+            MineshaftHooks.jigsaw = true;
+            MineshaftHooks.survey = true;
+            surveyWantedStarts = jigsawStarts;
+            Random sr = new Random(sampleSeed);
+            for (int i = 0; i < Math.max(sample, 1) && System.nanoTime() < deadline; i++) {
+                long seed = sr.nextLong();
+                oracle.runWorld(seed, null);
+                System.err.println("jigsaw survey world " + (i + 1) + " seed " + seed);
+            }
+            MineshaftHooks.out.close();
+            oracle.server.halt(true);
+            return;
         }
         if (surveyStarts > 0) {
             surveyWantedStarts = surveyStarts;
@@ -416,13 +434,114 @@ public class StrongholdDrawOracle {
         try {
             SeededLevel lvl = created.get();
             Hooks.reset(lvl, seed);
-            results = selector == null ? surveyMeasure(lvl, seed) : measure(lvl, seed, selector);
+            results = selector != null ? measure(lvl, seed, selector) : MineshaftHooks.jigsaw ? jigsawSurveyMeasure(lvl, seed) : surveyMeasure(lvl, seed);
         } finally {
             done.set(true);
             serverTask.join();
             deleteTree(universe.resolve(name));
         }
         return results;
+    }
+
+    /** Jigsaw survey: the structure (registry name without namespace) and, if above 0, the chunk radius around stronghold rings. */
+    private static String jigsawStructure = "trial_chambers";
+    private static int jigsawNear;
+
+    /**
+     * Decorates every chunk of randomly chosen valid jigsaw starts so each placement is recorded. With
+     * {@code --jigsaw-near R} only starts whose bounds reach within 6 chunks of a stronghold ring
+     * position are taken, and candidates are searched only within R chunks of the ring positions.
+     */
+    private List<JsonObject> jigsawSurveyMeasure(SeededLevel lvl, long seed) throws Exception {
+        MineshaftHooks.reset();
+        ChunkGeneratorStructureState gs = lvl.getChunkSource().getGeneratorState();
+        var structures = lvl.registryAccess().lookupOrThrow(Registries.STRUCTURE);
+        Structure target = structures.getValue(
+                net.minecraft.resources.ResourceKey.create(Registries.STRUCTURE, net.minecraft.resources.Identifier.withDefaultNamespace(jigsawStructure)));
+        Structure stronghold = structures.getValue(BuiltinStructures.STRONGHOLD);
+        StructureSet set = null;
+        List<ChunkPos> rings = new ArrayList<>();
+        for (var h : gs.possibleStructureSets()) {
+            if (h.value().structures().stream().anyMatch(e -> e.structure().value() == target)) {
+                set = h.value();
+            }
+            if (h.value().placement() instanceof ConcentricRingsStructurePlacement p
+                    && h.value().structures().stream().anyMatch(e -> e.structure().value() == stronghold)) {
+                rings = gs.getRingPositionsFor(p);
+            }
+        }
+        if (set == null) {
+            throw new IllegalStateException("no structure set for " + jigsawStructure);
+        }
+        java.util.LinkedHashSet<ChunkPos> candidates = new java.util.LinkedHashSet<>();
+        if (jigsawNear > 0) {
+            for (ChunkPos r : rings) {
+                for (int x = r.x - jigsawNear; x <= r.x + jigsawNear; x++) {
+                    for (int z = r.z - jigsawNear; z <= r.z + jigsawNear; z++) {
+                        if (set.placement().isStructureChunk(gs, x, z)) {
+                            candidates.add(new ChunkPos(x, z));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int x = -surveyRadius; x <= surveyRadius; x++) {
+                for (int z = -surveyRadius; z <= surveyRadius; z++) {
+                    if (set.placement().isStructureChunk(gs, x, z)) {
+                        candidates.add(new ChunkPos(x, z));
+                    }
+                }
+            }
+        }
+        List<ChunkPos> order = new ArrayList<>(candidates);
+        java.util.Collections.shuffle(order, new Random(seed ^ 0xA5A5A5L));
+        int done = 0;
+        int chunksDecorated = 0;
+        for (ChunkPos c : order) {
+            if (done >= surveyWantedStarts) {
+                break;
+            }
+            ChunkAccess ca = chunk(lvl, c.x, c.z, ChunkStatus.STRUCTURE_STARTS).get(timeoutSeconds, TimeUnit.SECONDS);
+            StructureStart ss = ca.getStartForStructure(target);
+            boolean valid = ss != null && ss.isValid();
+            MineshaftHooks.jigsawCandidate(seed, "minecraft:" + jigsawStructure, c, valid);
+            if (!valid) {
+                continue;
+            }
+            if (jigsawNear > 0) {
+                BoundingBox bb = ss.getBoundingBox();
+                boolean near = false;
+                for (ChunkPos r : rings) {
+                    if (r.x >= (bb.minX() >> 4) - 6 && r.x <= (bb.maxX() >> 4) + 6 && r.z >= (bb.minZ() >> 4) - 6 && r.z <= (bb.maxZ() >> 4) + 6) {
+                        near = true;
+                        break;
+                    }
+                }
+                if (!near) {
+                    continue;
+                }
+            }
+            TreeSet<long[]> targets = new TreeSet<>(Comparator.<long[]>comparingLong(a -> a[0]).thenComparingLong(a -> a[1]));
+            for (StructurePiece p : ss.getPieces()) {
+                BoundingBox bb = p.getBoundingBox();
+                for (int cx = bb.minX() >> 4; cx <= bb.maxX() >> 4; cx++) {
+                    for (int cz = bb.minZ() >> 4; cz <= bb.maxZ() >> 4; cz++) {
+                        targets.add(new long[] {cx, cz});
+                    }
+                }
+            }
+            List<CompletableFuture<ChunkAccess>> futs = new ArrayList<>();
+            for (long[] t : targets) {
+                futs.add(chunk(lvl, (int) t[0], (int) t[1], ChunkStatus.FEATURES));
+            }
+            for (CompletableFuture<ChunkAccess> f : futs) {
+                f.get(timeoutSeconds, TimeUnit.SECONDS);
+            }
+            chunksDecorated += targets.size();
+            done++;
+            System.err.println("seed " + seed + ": " + jigsawStructure + " " + done + "/" + surveyWantedStarts + " at " + c + ", " + targets.size() + " chunks, total " + chunksDecorated);
+        }
+        return List.of();
     }
 
     /** Mineshaft survey: starts wanted per world and the chunk radius scanned for their placement. */

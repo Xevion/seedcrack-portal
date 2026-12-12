@@ -28,8 +28,11 @@ import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.Xoroshiro128PlusPlus;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece;
 import net.minecraft.world.level.levelgen.structure.StructurePiece;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
+import net.minecraft.world.level.levelgen.structure.pools.JigsawJunction;
+import net.minecraft.world.level.levelgen.structure.structures.JigsawStructure;
 import net.minecraft.world.level.levelgen.structure.structures.MineshaftStructure;
 
 /**
@@ -53,6 +56,12 @@ public final class MineshaftHooks {
 
     /** Record every mineshaft placement in every chunk. */
     public static volatile boolean survey;
+
+    /**
+     * Record jigsaw structures (trial chambers placements, ancient city starts) and each generated
+     * chunk's beardifier input instead of mineshafts.
+     */
+    public static volatile boolean jigsaw;
 
     private static final ConcurrentHashMap<String, Boolean> STARTS_SEEN = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, AtomicInteger> ORDER = new ConcurrentHashMap<>();
@@ -130,6 +139,7 @@ public final class MineshaftHooks {
 
     public static void reset() {
         CARVED.clear();
+        BEARD.clear();
         STARTS_SEEN.clear();
         ORDER.clear();
     }
@@ -170,6 +180,7 @@ public final class MineshaftHooks {
         if (s.is(Blocks.DARK_OAK_LOG)) f |= 1 << 18;
         if (s.is(Blocks.DARK_OAK_FENCE)) f |= 1 << 19;
         if (s.is(Blocks.IRON_CHAIN)) f |= 1 << 20;
+        if (s.is(BlockTags.FEATURES_CANNOT_REPLACE)) f |= 1 << 21;
         return f;
     }
 
@@ -247,13 +258,25 @@ public final class MineshaftHooks {
 
     public static Object begin(StructureStart s, WorldGenLevel g, ChunkAccess chunk, WorldgenRandom rnd, int index, int step, ChunkPos cp) {
         PrintWriter w = out;
-        if (w == null || !(s.getStructure() instanceof MineshaftStructure)) {
+        if (w == null) {
             return null;
         }
         if (Hooks.level == null || g.getLevel() != Hooks.level) {
             return null;
         }
-        if (!survey && !(portalMode && Hooks.WATCH.containsKey(cp.toLong()))) {
+        if (jigsaw) {
+            if (!(s.getStructure() instanceof JigsawStructure)) {
+                return null;
+            }
+            // Ancient cities decorate after the strongholds; only their layout is recorded.
+            emitStart(w, s, g);
+            if (!"minecraft:trial_chambers".equals(structureName(s))) {
+                return null;
+            }
+        } else if (!(s.getStructure() instanceof MineshaftStructure)) {
+            return null;
+        }
+        if (!survey && !jigsaw && !(portalMode && Hooks.WATCH.containsKey(cp.toLong()))) {
             return null;
         }
         int lo = Integer.MAX_VALUE;
@@ -291,7 +314,9 @@ public final class MineshaftHooks {
         }
         c.spidersPlaced = placedSpiders;
         CURRENT.set(c);
-        emitStart(w, s, g);
+        if (!jigsaw) {
+            emitStart(w, s, g);
+        }
         return c;
     }
 
@@ -363,6 +388,28 @@ public final class MineshaftHooks {
                     j.addProperty(f, iv);
                 }
             }
+            if (p instanceof PoolElementStructurePiece pe) {
+                JsonArray at = new JsonArray();
+                at.add(pe.getPosition().getX());
+                at.add(pe.getPosition().getY());
+                at.add(pe.getPosition().getZ());
+                j.add("pos", at);
+                j.addProperty("rot", pe.getRotation().getSerializedName());
+                j.addProperty("gld", pe.getGroundLevelDelta());
+                j.addProperty("element", String.valueOf(pe.getElement()));
+                j.addProperty("projection", pe.getElement().getProjection().getName());
+                JsonArray js = new JsonArray();
+                for (JigsawJunction jj : pe.getJunctions()) {
+                    JsonArray a = new JsonArray();
+                    a.add(jj.getSourceX());
+                    a.add(jj.getSourceGroundY());
+                    a.add(jj.getSourceZ());
+                    a.add(jj.getDeltaY());
+                    a.add(jj.getDestProjection().getName());
+                    js.add(a);
+                }
+                j.add("junctions", js);
+            }
             Object ent = field(p, "childEntranceBoxes");
             if (ent instanceof List<?> l) {
                 JsonArray ea = new JsonArray();
@@ -377,6 +424,9 @@ public final class MineshaftHooks {
             pieces.add(j);
         }
         o.add("pieces", pieces);
+        if (s.getStructure() instanceof JigsawStructure js) {
+            o.addProperty("adaptation", js.terrainAdaptation().name());
+        }
         if (s.getStructure() instanceof MineshaftStructure) {
             BlockPos center = s.getBoundingBox().getCenter();
             net.minecraft.server.level.ServerLevel lvl = (net.minecraft.server.level.ServerLevel) Hooks.level;
@@ -521,6 +571,104 @@ public final class MineshaftHooks {
         o.addProperty("cz", cp.z);
         o.addProperty("normal", normal);
         o.addProperty("mesa", mesa);
+        synchronized (w) {
+            w.println(GSON.toJson(o));
+            w.flush();
+        }
+    }
+
+    private static String structureName(StructureStart s) {
+        net.minecraft.server.level.ServerLevel lvl = (net.minecraft.server.level.ServerLevel) Hooks.level;
+        return String.valueOf(lvl.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.STRUCTURE).getKey(s.getStructure()));
+    }
+
+    /** One jigsaw survey candidate chunk and whether the structure got a valid start there. */
+    public static void jigsawCandidate(long seed, String structure, ChunkPos cp, boolean valid) {
+        PrintWriter w = out;
+        if (w == null) {
+            return;
+        }
+        JsonObject o = new JsonObject();
+        o.addProperty("kind", "jigsaw_candidate");
+        o.addProperty("seed", seed);
+        o.addProperty("structure", structure);
+        o.addProperty("cx", cp.x);
+        o.addProperty("cz", cp.z);
+        o.addProperty("valid", valid);
+        synchronized (w) {
+            w.println(GSON.toJson(o));
+            w.flush();
+        }
+    }
+
+    private static final ThreadLocal<List<String>> BEARD_RIGID_OWNERS = ThreadLocal.withInitial(ArrayList::new);
+    private static final ThreadLocal<List<String>> BEARD_JUNCTION_OWNERS = ThreadLocal.withInitial(ArrayList::new);
+    private static final ConcurrentHashMap<Long, JsonObject> BEARD = new ConcurrentHashMap<>();
+
+    /** Called by the patched Beardifier.forStructuresInChunk before it collects pieces. */
+    public static void beardBegin() {
+        BEARD_RIGID_OWNERS.get().clear();
+        BEARD_JUNCTION_OWNERS.get().clear();
+    }
+
+    /** Called after each rigid piece (kind 0) or junction (kind 1) is added, with its structure. */
+    public static void beardOwner(StructureStart s, int kind) {
+        if (!jigsaw || Hooks.level == null) {
+            return;
+        }
+        (kind == 0 ? BEARD_RIGID_OWNERS : BEARD_JUNCTION_OWNERS).get().add(structureName(s));
+    }
+
+    /** Called with the finished lists; remembers the chunk's beardifier input by structure. */
+    public static void beardDone(ChunkPos cp, List<net.minecraft.world.level.levelgen.Beardifier.Rigid> rigids, List<JigsawJunction> junctions) {
+        if (!jigsaw || out == null) {
+            return;
+        }
+        List<String> rigidOwners = BEARD_RIGID_OWNERS.get();
+        List<String> junctionOwners = BEARD_JUNCTION_OWNERS.get();
+        JsonObject o = new JsonObject();
+        JsonArray pieces = new JsonArray();
+        for (int i = 0; i < rigids.size(); i++) {
+            var r = rigids.get(i);
+            BoundingBox b = r.box();
+            JsonArray a = new JsonArray();
+            a.add(r.terrainAdjustment().name());
+            for (int v : new int[] {b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ(), r.groundLevelDelta()}) {
+                a.add(v);
+            }
+            a.add(i < rigidOwners.size() ? rigidOwners.get(i) : "?");
+            pieces.add(a);
+        }
+        JsonArray js = new JsonArray();
+        for (int i = 0; i < junctions.size(); i++) {
+            JigsawJunction j = junctions.get(i);
+            JsonArray a = new JsonArray();
+            a.add(j.getSourceX());
+            a.add(j.getSourceGroundY());
+            a.add(j.getSourceZ());
+            a.add(i < junctionOwners.size() ? junctionOwners.get(i) : "?");
+            js.add(a);
+        }
+        o.add("pieces", pieces);
+        o.add("junctions", js);
+        BEARD.put(cp.toLong(), o);
+    }
+
+    /** Called when a chunk's noise stage is done: emits what its beardifier was built from. */
+    public static void noised(ChunkAccess chunk) {
+        PrintWriter w = out;
+        if (!jigsaw || w == null || Hooks.level == null) {
+            return;
+        }
+        ChunkPos cp = chunk.getPos();
+        JsonObject beard = BEARD.remove(cp.toLong());
+        JsonObject o = new JsonObject();
+        o.addProperty("kind", "beard");
+        o.addProperty("seed", Hooks.levelSeed);
+        o.addProperty("cx", cp.x);
+        o.addProperty("cz", cp.z);
+        o.add("pieces", beard == null ? new JsonArray() : beard.get("pieces"));
+        o.add("junctions", beard == null ? new JsonArray() : beard.get("junctions"));
         synchronized (w) {
             w.println(GSON.toJson(o));
             w.flush();

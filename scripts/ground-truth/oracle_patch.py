@@ -73,7 +73,36 @@ PATCHES = {
             """				return new Beardifier(List.copyOf(list2), List.copyOf(list3), boundingBox3);
 """,
             """				oracle.Hooks.beardifier(chunkPos, list2, list3);
+				oracle.MineshaftHooks.beardDone(chunkPos, list2, list3);
 				return new Beardifier(List.copyOf(list2), List.copyOf(list3), boundingBox3);
+""",
+        ),
+        (
+            """			List<Beardifier.Rigid> list2 = new ArrayList();
+""",
+            """			List<Beardifier.Rigid> list2 = new ArrayList();
+			oracle.MineshaftHooks.beardBegin();
+""",
+        ),
+        (
+            """								list2.add(new Beardifier.Rigid(poolElementStructurePiece.getBoundingBox(), terrainAdjustment, poolElementStructurePiece.getGroundLevelDelta()));
+""",
+            """								list2.add(new Beardifier.Rigid(poolElementStructurePiece.getBoundingBox(), terrainAdjustment, poolElementStructurePiece.getGroundLevelDelta()));
+								oracle.MineshaftHooks.beardOwner(structureStart, 0);
+""",
+        ),
+        (
+            """									list3.add(jigsawJunction);
+""",
+            """									list3.add(jigsawJunction);
+									oracle.MineshaftHooks.beardOwner(structureStart, 1);
+""",
+        ),
+        (
+            """							list2.add(new Beardifier.Rigid(structurePiece.getBoundingBox(), terrainAdjustment, 0));
+""",
+            """							list2.add(new Beardifier.Rigid(structurePiece.getBoundingBox(), terrainAdjustment, 0));
+							oracle.MineshaftHooks.beardOwner(structureStart, 0);
 """,
         ),
     ],
@@ -85,6 +114,7 @@ PATCHES = {
 """,
             """		noiseChunk.stopInterpolation();
 		oracle.Hooks.noised(chunkAccess);
+		oracle.MineshaftHooks.noised(chunkAccess);
 		return chunkAccess;
 """,
         ),
