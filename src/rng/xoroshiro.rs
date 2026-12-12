@@ -91,8 +91,8 @@ impl WorldgenRandom {
     /// `LegacyRandomSource.nextLong` on top of `next(32)`.
     #[inline]
     pub fn next_long(&mut self) -> i64 {
-        let hi = self.next_int32() as i64;
-        let lo = self.next_int32() as i64;
+        let hi = i64::from(self.next_int32());
+        let lo = i64::from(self.next_int32());
         (hi << 32).wrapping_add(lo)
     }
 
@@ -106,9 +106,9 @@ impl WorldgenRandom {
         self.set_seed(world_seed);
         let m = self.next_long() | 1;
         let n = self.next_long() | 1;
-        let decoration_seed = (block_x as i64)
+        let decoration_seed = i64::from(block_x)
             .wrapping_mul(m)
-            .wrapping_add((block_z as i64).wrapping_mul(n))
+            .wrapping_add(i64::from(block_z).wrapping_mul(n))
             ^ world_seed;
         self.set_seed(decoration_seed);
         decoration_seed
@@ -118,8 +118,8 @@ impl WorldgenRandom {
     pub fn set_feature_seed(&mut self, decoration_seed: i64, feature_index: i32, step: i32) {
         self.set_seed(
             decoration_seed
-                .wrapping_add(feature_index as i64)
-                .wrapping_add(10000_i64.wrapping_mul(step as i64)),
+                .wrapping_add(i64::from(feature_index))
+                .wrapping_add(10000_i64.wrapping_mul(i64::from(step))),
         );
     }
 }
@@ -127,6 +127,7 @@ impl WorldgenRandom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use assert2::assert;
 
     #[test]
     fn test_xoroshiro_seed_upgrade() {
@@ -142,8 +143,8 @@ mod tests {
 
         for &(seed, expected_lo, expected_hi) in cases {
             let (lo, hi) = upgrade_seed_to_128bit(seed);
-            assert_eq!(lo, expected_lo, "seed upgrade lo failed for seed {}", seed);
-            assert_eq!(hi, expected_hi, "seed upgrade hi failed for seed {}", seed);
+            assert!(lo == expected_lo, "seed upgrade lo failed for seed {seed}");
+            assert!(hi == expected_hi, "seed upgrade hi failed for seed {seed}");
         }
     }
 
@@ -184,9 +185,9 @@ mod tests {
 
         for &(seed, n1, n2, n3) in cases {
             let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
-            assert_eq!(rng.next_long(), n1, "nextLong(1) failed for seed {}", seed);
-            assert_eq!(rng.next_long(), n2, "nextLong(2) failed for seed {}", seed);
-            assert_eq!(rng.next_long(), n3, "nextLong(3) failed for seed {}", seed);
+            assert!(rng.next_long() == n1, "nextLong(1) failed for seed {seed}");
+            assert!(rng.next_long() == n2, "nextLong(2) failed for seed {seed}");
+            assert!(rng.next_long() == n3, "nextLong(3) failed for seed {seed}");
         }
     }
 
@@ -194,7 +195,10 @@ mod tests {
     fn test_xoroshiro_next_float() {
         const EPSILON: f32 = 1e-6;
 
-        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
+        #[expect(
+            clippy::excessive_precision,
+            reason = "vectors are Java's printed floats, kept verbatim"
+        )]
         let cases: &[(i64, f32, f32, f32)] = &[
             (0, 0.164743662, 0.799745679, 0.251196146),
             (1, 0.943964720, 0.349745870, 0.901235104),
@@ -211,24 +215,15 @@ mod tests {
 
             assert!(
                 (actual_f1 - f1).abs() < EPSILON,
-                "nextFloat(1) failed for seed {}: expected {}, got {}",
-                seed,
-                f1,
-                actual_f1
+                "nextFloat(1) failed for seed {seed}: expected {f1}, got {actual_f1}"
             );
             assert!(
                 (actual_f2 - f2).abs() < EPSILON,
-                "nextFloat(2) failed for seed {}: expected {}, got {}",
-                seed,
-                f2,
-                actual_f2
+                "nextFloat(2) failed for seed {seed}: expected {f2}, got {actual_f2}"
             );
             assert!(
                 (actual_f3 - f3).abs() < EPSILON,
-                "nextFloat(3) failed for seed {}: expected {}, got {}",
-                seed,
-                f3,
-                actual_f3
+                "nextFloat(3) failed for seed {seed}: expected {f3}, got {actual_f3}"
             );
         }
     }
@@ -239,7 +234,6 @@ mod tests {
     fn test_worldgen_set_decoration_seed() {
         const EPSILON: f32 = 1e-6;
 
-        #[allow(clippy::excessive_precision)]
         let cases: &[(i64, i32, i32, i64, f32, f32)] = &[
             (0, 0, 0, 0, 0.16474366, 0.7997457),
             (0, 16, 16, -6363423551466207232, 0.33205426, 0.45228678),
@@ -271,8 +265,8 @@ mod tests {
         for &(world_seed, block_x, block_z, expected_dec_seed, f1, f2) in cases {
             let mut rng = WorldgenRandom::new(0);
             let dec_seed = rng.set_decoration_seed(world_seed, block_x, block_z);
-            assert_eq!(
-                dec_seed, expected_dec_seed,
+            assert!(
+                dec_seed == expected_dec_seed,
                 "decoration seed for ({world_seed}, {block_x}, {block_z})"
             );
             assert!(
@@ -290,7 +284,6 @@ mod tests {
     fn test_worldgen_set_feature_seed_after_decoration() {
         const EPSILON: f32 = 1e-6;
 
-        #[allow(clippy::excessive_precision)]
         let cases: &[(i64, i32, i32, f32, f32)] = &[
             (0, 0, 0, 0.82387483, 0.70803916),
             (0, 16, 16, 0.9259413, 0.19366187),

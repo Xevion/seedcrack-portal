@@ -19,6 +19,10 @@ fn join(first: Parameter, last: Parameter) -> Parameter {
     Parameter::new(first.min, last.max)
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "fills Option<Biome> table cells beside None"
+)]
 const fn full(biome: Biome) -> Option<Biome> {
     Some(biome)
 }
@@ -626,6 +630,7 @@ impl Builder {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "port of addValleys, kept whole")]
     fn add_valleys(&mut self, weirdness: Parameter) {
         let (full_range, coast, near, mid, far, inland) = (
             self.full_range,
@@ -808,6 +813,10 @@ impl Builder {
         PLATEAU_BIOMES[i][j]
     }
 
+    #[expect(
+        clippy::unused_self,
+        reason = "kept beside the other pick_* methods, as in Java"
+    )]
     fn pick_peak(&self, i: usize, j: usize, weirdness: Parameter) -> Biome {
         if i <= 2 {
             if weirdness.max < 0 {

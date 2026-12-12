@@ -18,7 +18,7 @@ pub struct Args {
 pub enum Command {
     /// Search world seeds for strongholds whose portal has all 12 eyes
     Scan {
-        /// First low-48-bit seed to scan (accepts 1T, 1B, 1M, 1K, 1_000_000)
+        /// First low-48-bit seed to scan (accepts 1T, 1B, 1M, 1K, `1_000_000`)
         #[arg(short, long, value_parser = parse_count, default_value = "0")]
         start: u64,
 

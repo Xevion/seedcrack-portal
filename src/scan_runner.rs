@@ -33,6 +33,8 @@ pub enum ScanError {
         path: PathBuf,
         source: serde_json::Error,
     },
+    #[snafu(display("cannot encode the checkpoint"))]
+    EncodeCheckpoint { source: serde_json::Error },
     #[snafu(display("cannot write checkpoint {}", path.display()))]
     WriteCheckpoint {
         path: PathBuf,
@@ -50,8 +52,8 @@ pub enum ScanError {
     ))]
     ResumeMismatch {
         setting: &'static str,
-        saved: String,
-        requested: String,
+        saved: Box<str>,
+        requested: Box<str>,
     },
     #[snafu(display("GPU scan failed"))]
     Gpu { source: GpuError },
@@ -80,8 +82,8 @@ fn resume_setting<T: PartialEq + Debug>(
     match (requested, saved) {
         (Some(requested), Some(saved)) if requested != saved => scan_error::ResumeMismatch {
             setting,
-            saved: format!("{saved:?}"),
-            requested: format!("{requested:?}"),
+            saved: format!("{saved:?}").into_boxed_str(),
+            requested: format!("{requested:?}").into_boxed_str(),
         }
         .fail(),
         (requested, saved) => Ok(requested.or(saved)),
@@ -92,7 +94,7 @@ fn format_rate(per_sec: f64) -> String {
     match per_sec {
         r if r >= 1e9 => format!("{:.2}G", r / 1e9),
         r if r >= 1e6 => format!("{:.1}M", r / 1e6),
-        r => format!("{:.0}", r),
+        r => format!("{r:.0}"),
     }
 }
 
@@ -110,6 +112,10 @@ pub struct ScanOptions {
     pub check_biome: bool,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the pipeline shares its counters with the loop"
+)]
 pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
     let ScanOptions {
         start,
@@ -249,7 +255,7 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
                 eyes: Some(eyes),
                 output: Some(output.to_owned()),
             };
-            let json = serde_json::to_string(&ck).expect("checkpoint serializes");
+            let json = serde_json::to_string(&ck).context(scan_error::EncodeCheckpoint)?;
             write_atomic(checkpoint_path, json.as_bytes()).context(
                 scan_error::WriteCheckpoint {
                     path: checkpoint_path,

@@ -39,7 +39,7 @@ impl Parameter {
 
     /// Java's long division truncates toward zero.
     fn center(self) -> i64 {
-        (self.min + self.max) / 2
+        i64::midpoint(self.min, self.max)
     }
 }
 
@@ -157,6 +157,7 @@ impl SearchTree {
                 let best = last
                     .0
                     .map_or(i64::MAX, |leaf| self.nodes[leaf as usize].distance(&axes));
+                #[expect(clippy::expect_used, reason = "tree invariant")]
                 self.descend(first, len, &axes, last.0, best)
                     .0
                     .expect("a subtree holds a leaf nearer than i64::MAX")
@@ -224,6 +225,7 @@ impl SearchTree {
                 best = Some((axis, leaves.to_vec()));
             }
         }
+        #[expect(clippy::expect_used, reason = "tree invariant")]
         let (axis, mut order) = best.expect("a list longer than a node has a cheapest axis");
 
         let mut buckets: Vec<(&mut [u32], [Parameter; AXES])> = order
@@ -264,6 +266,7 @@ impl SearchTree {
                 *slot = Some(parameter.span(*slot));
             }
         }
+        #[expect(clippy::expect_used, reason = "tree invariant")]
         held.map(|parameter| parameter.expect("a subtree has at least one child"))
     }
 

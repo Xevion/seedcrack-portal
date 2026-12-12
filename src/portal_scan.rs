@@ -61,6 +61,7 @@ pub fn scan_low48_eyes(low48: u64, eyes: u32) -> Vec<Candidate> {
 mod tests {
     use super::*;
     use crate::stronghold_gen::generate_stronghold as generate;
+    use assert2::assert;
 
     const KNOWN_SEED: i64 = -4009611042014201934;
 
@@ -71,6 +72,6 @@ mod tests {
         let low48 = KNOWN_SEED as u64 & ((1 << LOW_BITS) - 1);
         let stronghold = generate(low48 as i64, 103, 72);
         let check = PortalCheck::new(&portal_eye_requirements(&stronghold));
-        assert_eq!(check.scan_high_bits(low48), vec![KNOWN_SEED]);
+        assert!(check.scan_high_bits(low48) == vec![KNOWN_SEED]);
     }
 }

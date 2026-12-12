@@ -31,6 +31,7 @@ impl ClimateSampler {
             .noise_names
             .iter()
             .map(|name| {
+                #[expect(clippy::expect_used, reason = "graph invariant")]
                 let parameters = data
                     .noise(name)
                     .expect("the graph only names noises the data holds");

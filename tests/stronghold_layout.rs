@@ -1,9 +1,16 @@
 //! Stronghold layout and portal eye offsets against pieces and frames recorded from a real
 //! 1.21.11 server (`tests/data/stronghold_truth`).
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "fixture loading should fail loudly"
+)]
+
 use std::fs;
 use std::path::Path;
 
+use assert2::assert;
 use seedcrack::WorldgenRandom;
 use seedcrack::stronghold_gen::{
     Piece, PieceKind, Stronghold, generate_stronghold, portal_eye_requirements,
@@ -62,7 +69,7 @@ fn piece_diff(piece: &Piece, truth: &Value) -> Option<String> {
         .iter()
         .map(|n| n.as_i64().expect("BB entry"))
         .collect();
-    if ours.iter().zip(&theirs).any(|(&a, &b)| a as i64 != b) {
+    if ours.iter().zip(&theirs).any(|(&a, &b)| i64::from(a) != b) {
         return Some(format!("BB {ours:?} vs {theirs:?}"));
     }
     if truth["id"] != piece.kind.id() {
@@ -117,7 +124,7 @@ fn layout_diff(sh: &Stronghold, truth: &TruthStronghold) -> Option<String> {
 #[test]
 fn generated_layout_matches_recorded_strongholds() {
     let truth = load_truth();
-    assert_eq!(truth.len(), 30);
+    assert!(truth.len() == 30);
 
     let failures: Vec<String> = truth
         .iter()
@@ -227,7 +234,7 @@ fn predicted_eye_rolls_match_recorded_frames() {
             });
             match fitting {
                 Some(off) => {
-                    cave_shifted.push(format!("{label}: recorded stream fits offset {off}"))
+                    cave_shifted.push(format!("{label}: recorded stream fits offset {off}"));
                 }
                 None => failures.push(format!("{label}: no offset up to the prediction fits")),
             }

@@ -108,7 +108,7 @@ impl WorldgenData {
             let mut entry = archive
                 .by_index(index)
                 .context(data_error::Zip { path: jar })?;
-            let Ok(name) = entry.name().map(|name| name.into_owned()) else {
+            let Ok(name) = entry.name().map(std::borrow::Cow::into_owned) else {
                 continue;
             };
             let in_scope = (name.starts_with(NOISE_DIR)
@@ -116,7 +116,9 @@ impl WorldgenData {
                 || name.starts_with(BIOME_TAG_DIR)
                 || name == NOISE_SETTINGS
                 || name == STRONGHOLD_SET)
-                && name.ends_with(".json");
+                && Path::new(&name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
             if !in_scope {
                 continue;
             }

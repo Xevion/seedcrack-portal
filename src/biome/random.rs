@@ -75,8 +75,8 @@ impl PositionalFactory {
     /// `fromHashOf`: the MD5 of the name, halves big-endian, xored with the factory's pair.
     pub fn from_hash_of(&self, name: &str) -> XoroshiroRandom {
         let digest: [u8; 16] = Md5::digest(name.as_bytes()).into();
-        let lo = i64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
-        let hi = i64::from_be_bytes(digest[8..].try_into().expect("8 bytes"));
+        let digest = u128::from_be_bytes(digest);
+        let (lo, hi) = ((digest >> 64) as i64, digest as i64);
         XoroshiroRandom::from_pair(lo ^ self.lo, hi ^ self.hi)
     }
 }

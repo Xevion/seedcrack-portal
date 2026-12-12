@@ -11,8 +11,8 @@ pub struct ParseCountError {
 }
 
 /// Parse human-readable count formats
-/// Accepts: 1T, 1B, 1M, 1K, 1_000_000, 1e12, plain numbers
-/// Examples: "1T" -> 1_000_000_000_000, "100M" -> 100_000_000
+/// Accepts: 1T, 1B, 1M, 1K, `1_000_000`, 1e12, plain numbers
+/// Examples: "1T" -> `1_000_000_000_000`, "100M" -> `100_000_000`
 pub fn parse_count(input: &str) -> Result<u64, ParseCountError> {
     let s = input.trim().replace('_', "");
     let invalid = || ParseCountError {
@@ -44,16 +44,17 @@ pub fn parse_count(input: &str) -> Result<u64, ParseCountError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use assert2::assert;
 
     #[test]
     fn test_parse_count() {
-        assert_eq!(parse_count("1000").unwrap(), 1_000);
-        assert_eq!(parse_count("1_000_000").unwrap(), 1_000_000);
-        assert_eq!(parse_count("1K").unwrap(), 1_000);
-        assert_eq!(parse_count("1M").unwrap(), 1_000_000);
-        assert_eq!(parse_count("1B").unwrap(), 1_000_000_000);
-        assert_eq!(parse_count("1T").unwrap(), 1_000_000_000_000);
-        assert_eq!(parse_count("1.5T").unwrap(), 1_500_000_000_000);
-        assert_eq!(parse_count("1e12").unwrap(), 1_000_000_000_000);
+        assert!(parse_count("1000").unwrap() == 1_000);
+        assert!(parse_count("1_000_000").unwrap() == 1_000_000);
+        assert!(parse_count("1K").unwrap() == 1_000);
+        assert!(parse_count("1M").unwrap() == 1_000_000);
+        assert!(parse_count("1B").unwrap() == 1_000_000_000);
+        assert!(parse_count("1T").unwrap() == 1_000_000_000_000);
+        assert!(parse_count("1.5T").unwrap() == 1_500_000_000_000);
+        assert!(parse_count("1e12").unwrap() == 1_000_000_000_000);
     }
 }

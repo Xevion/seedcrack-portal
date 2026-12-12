@@ -203,7 +203,7 @@ impl JobBatch {
             for r in &jumps {
                 self.req_block_x.push(r.block_x);
                 self.req_block_z.push(r.block_z);
-                self.req_mask.push(r.eye_mask as u32);
+                self.req_mask.push(u32::from(r.eye_mask));
                 self.req_cols.extend(r.jump.words());
             }
             self.req_start.push(self.req_mask.len() as u32);
@@ -219,7 +219,7 @@ impl JobBatch {
         }
     }
 
-    pub fn merge(&mut self, other: JobBatch) {
+    pub fn merge(&mut self, other: Self) {
         if other.is_empty() {
             return;
         }
@@ -391,6 +391,7 @@ impl GpuScanner {
 mod tests {
     use super::*;
     use crate::portal_scan::scan_low48_eyes;
+    use assert2::assert;
 
     fn sorted(mut v: Vec<Candidate>) -> Vec<(i64, usize)> {
         v.sort_by_key(|c| (c.world_seed, c.stronghold_index));
@@ -410,18 +411,18 @@ mod tests {
         let gpu = scanner.scan(&batch).unwrap();
         let hits = cpu.len();
         assert!(hits > 0);
-        assert_eq!(sorted(gpu), sorted(cpu));
+        assert!(sorted(gpu) == sorted(cpu));
         hits
     }
 
     #[test]
-    #[ignore] // needs a CUDA device
+    #[ignore = "needs a CUDA device"]
     fn gpu_matches_cpu_on_relaxed_scan() {
         assert_gpu_matches_cpu(5);
     }
 
     #[test]
-    #[ignore] // needs a CUDA device
+    #[ignore = "needs a CUDA device"]
     fn gpu_keeps_every_hit_when_a_launch_overflows() {
         let hits = assert_gpu_matches_cpu(2);
         assert!(

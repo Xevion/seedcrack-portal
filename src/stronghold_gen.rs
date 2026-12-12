@@ -27,25 +27,20 @@ pub enum Direction {
 
 impl Direction {
     // Direction.Plane.HORIZONTAL order
-    const HORIZONTAL: [Direction; 4] = [
-        Direction::North,
-        Direction::East,
-        Direction::South,
-        Direction::West,
-    ];
+    const HORIZONTAL: [Self; 4] = [Self::North, Self::East, Self::South, Self::West];
 
     /// `Direction.get2DDataValue`, the `O` field in saved piece data.
     pub fn data_2d(self) -> u8 {
         match self {
-            Direction::South => 0,
-            Direction::West => 1,
-            Direction::North => 2,
-            Direction::East => 3,
+            Self::South => 0,
+            Self::West => 1,
+            Self::North => 2,
+            Self::East => 3,
         }
     }
 
     fn is_z_axis(self) -> bool {
-        matches!(self, Direction::North | Direction::South)
+        matches!(self, Self::North | Self::South)
     }
 }
 
@@ -61,7 +56,10 @@ pub struct BoundingBox {
 
 impl BoundingBox {
     /// `BoundingBox.orientBox`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors BoundingBox.orientBox's signature"
+    )]
     fn orient(
         x: i32,
         y: i32,
@@ -124,10 +122,10 @@ pub enum SmallDoor {
 impl SmallDoor {
     pub fn name(self) -> &'static str {
         match self {
-            SmallDoor::Opening => "OPENING",
-            SmallDoor::WoodDoor => "WOOD_DOOR",
-            SmallDoor::Grates => "GRATES",
-            SmallDoor::IronDoor => "IRON_DOOR",
+            Self::Opening => "OPENING",
+            Self::WoodDoor => "WOOD_DOOR",
+            Self::Grates => "GRATES",
+            Self::IronDoor => "IRON_DOOR",
         }
     }
 }
@@ -167,19 +165,19 @@ impl PieceKind {
     /// Structure piece id as written to saved data.
     pub fn id(self) -> &'static str {
         match self {
-            PieceKind::Start => "minecraft:shstart",
-            PieceKind::Straight { .. } => "minecraft:shs",
-            PieceKind::PrisonHall => "minecraft:shph",
-            PieceKind::LeftTurn => "minecraft:shlt",
-            PieceKind::RightTurn => "minecraft:shrt",
-            PieceKind::RoomCrossing { .. } => "minecraft:shrc",
-            PieceKind::StraightStairsDown => "minecraft:shssd",
-            PieceKind::StairsDown => "minecraft:shsd",
-            PieceKind::FiveCrossing { .. } => "minecraft:sh5c",
-            PieceKind::ChestCorridor => "minecraft:shcc",
-            PieceKind::FillerCorridor { .. } => "minecraft:shfc",
-            PieceKind::Library { .. } => "minecraft:shli",
-            PieceKind::PortalRoom => "minecraft:shpr",
+            Self::Start => "minecraft:shstart",
+            Self::Straight { .. } => "minecraft:shs",
+            Self::PrisonHall => "minecraft:shph",
+            Self::LeftTurn => "minecraft:shlt",
+            Self::RightTurn => "minecraft:shrt",
+            Self::RoomCrossing { .. } => "minecraft:shrc",
+            Self::StraightStairsDown => "minecraft:shssd",
+            Self::StairsDown => "minecraft:shsd",
+            Self::FiveCrossing { .. } => "minecraft:sh5c",
+            Self::ChestCorridor => "minecraft:shcc",
+            Self::FillerCorridor { .. } => "minecraft:shfc",
+            Self::Library { .. } => "minecraft:shli",
+            Self::PortalRoom => "minecraft:shpr",
         }
     }
 }
@@ -345,37 +343,36 @@ impl Generator {
             return None;
         }
 
-        let (kind, entry_door) = match class {
-            Class::PortalRoom => (PieceKind::PortalRoom, SmallDoor::Opening),
-            _ => {
-                let entry_door = self.random_small_door();
-                let kind = match class {
-                    Class::Straight => PieceKind::Straight {
-                        left: self.rng.next_int_bounded(2) == 0,
-                        right: self.rng.next_int_bounded(2) == 0,
-                    },
-                    Class::PrisonHall => PieceKind::PrisonHall,
-                    Class::LeftTurn => PieceKind::LeftTurn,
-                    Class::RightTurn => PieceKind::RightTurn,
-                    Class::RoomCrossing => PieceKind::RoomCrossing {
-                        room_type: self.rng.next_int_bounded(5) as u8,
-                    },
-                    Class::StraightStairsDown => PieceKind::StraightStairsDown,
-                    Class::StairsDown => PieceKind::StairsDown,
-                    Class::FiveCrossing => PieceKind::FiveCrossing {
-                        left_low: self.rng.next_boolean(),
-                        left_high: self.rng.next_boolean(),
-                        right_low: self.rng.next_boolean(),
-                        right_high: self.rng.next_int_bounded(3) > 0,
-                    },
-                    Class::ChestCorridor => PieceKind::ChestCorridor,
-                    Class::Library => PieceKind::Library {
-                        tall: bb.y_span() > 6,
-                    },
-                    Class::PortalRoom => unreachable!(),
-                };
-                (kind, entry_door)
-            }
+        let (kind, entry_door) = if class == Class::PortalRoom {
+            (PieceKind::PortalRoom, SmallDoor::Opening)
+        } else {
+            let entry_door = self.random_small_door();
+            let kind = match class {
+                Class::Straight => PieceKind::Straight {
+                    left: self.rng.next_int_bounded(2) == 0,
+                    right: self.rng.next_int_bounded(2) == 0,
+                },
+                Class::PrisonHall => PieceKind::PrisonHall,
+                Class::LeftTurn => PieceKind::LeftTurn,
+                Class::RightTurn => PieceKind::RightTurn,
+                Class::RoomCrossing => PieceKind::RoomCrossing {
+                    room_type: self.rng.next_int_bounded(5) as u8,
+                },
+                Class::StraightStairsDown => PieceKind::StraightStairsDown,
+                Class::StairsDown => PieceKind::StairsDown,
+                Class::FiveCrossing => PieceKind::FiveCrossing {
+                    left_low: self.rng.next_boolean(),
+                    left_high: self.rng.next_boolean(),
+                    right_low: self.rng.next_boolean(),
+                    right_high: self.rng.next_int_bounded(3) > 0,
+                },
+                Class::ChestCorridor => PieceKind::ChestCorridor,
+                Class::Library => PieceKind::Library {
+                    tall: bb.y_span() > 6,
+                },
+                Class::PortalRoom => unreachable!(),
+            };
+            (kind, entry_door)
         };
 
         Some(Piece {
@@ -653,8 +650,9 @@ pub fn generate_stronghold(world_seed: i64, chunk_x: i32, chunk_z: i32) -> Stron
     loop {
         let seed = calculate_large_feature_seed(world_seed.wrapping_add(attempt), chunk_x, chunk_z);
         attempt += 1;
-        if generator.attempt(seed, chunk_x, chunk_z) {
-            let portal_room = generator.portal_room.expect("portal room checked above");
+        if generator.attempt(seed, chunk_x, chunk_z)
+            && let Some(portal_room) = generator.portal_room
+        {
             return Stronghold {
                 pieces: generator.pieces,
                 portal_room,

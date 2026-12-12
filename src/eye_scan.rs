@@ -8,6 +8,11 @@
 //! The Xoroshiro128 state update is linear over GF(2), so skipping `offset` draws is a
 //! 128x128 bit-matrix product instead of `offset` steps.
 
+#![expect(
+    clippy::inline_always,
+    reason = "the per-seed check runs 65,536 times per layout; its helpers must inline into it"
+)]
+
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -28,7 +33,7 @@ fn step(s0: u64, s1: u64) -> (u64, u64, u64) {
 #[inline(always)]
 fn transition(v: u128) -> u128 {
     let (_, a, b) = step(v as u64, (v >> 64) as u64);
-    a as u128 | (b as u128) << 64
+    u128::from(a) | u128::from(b) << 64
 }
 
 /// Seeds a Xoroshiro stream from a 64-bit seed (`RandomSupport.upgradeSeedTo128bit`).
@@ -50,7 +55,7 @@ fn worldgen_long(s0: &mut u64, s1: &mut u64) -> i64 {
     let (b, m0, m1) = step(n0, n1);
     *s0 = m0;
     *s1 = m1;
-    (((a >> 32) as u32 as i32 as i64) << 32).wrapping_add((b >> 32) as u32 as i32 as i64)
+    (i64::from((a >> 32) as u32 as i32) << 32).wrapping_add(i64::from((b >> 32) as u32 as i32))
 }
 
 /// A 128x128 bit matrix over GF(2), stored as the image of each basis bit.
@@ -79,12 +84,12 @@ impl Jump {
     }
 
     /// `self` applied after `first`.
-    fn after(&self, first: &Jump) -> Jump {
+    fn after(&self, first: &Self) -> Self {
         let mut cols = [0u128; 128];
         for (c, f) in cols.iter_mut().zip(first.cols.iter()) {
             *c = self.apply(*f);
         }
-        Jump { cols }
+        Self { cols }
     }
 
     /// The matrix for `draws` consecutive state transitions.
@@ -105,13 +110,13 @@ impl Jump {
     }
 
     /// [`Jump::for_draws`], memoized: layouts reuse a small set of draw offsets.
-    pub fn cached(draws: u32) -> Cow<'static, Jump> {
+    pub fn cached(draws: u32) -> Cow<'static, Self> {
         static CACHE: OnceLock<Box<[OnceLock<Box<Jump>>]>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| (0..CACHED_DRAWS).map(|_| OnceLock::new()).collect());
-        match cache.get(draws as usize) {
-            Some(slot) => Cow::Borrowed(slot.get_or_init(|| Box::new(Self::for_draws(draws)))),
-            None => Cow::Owned(Self::for_draws(draws)),
-        }
+        cache.get(draws as usize).map_or_else(
+            || Cow::Owned(Self::for_draws(draws)),
+            |slot| Cow::Borrowed(&**slot.get_or_init(|| Box::new(Self::for_draws(draws)))),
+        )
     }
 
     /// Image of each state bit, as `(low, high)` words ready for upload to a GPU.
@@ -213,15 +218,15 @@ impl PortalCheck {
         let m = worldgen_long(&mut s0, &mut s1) | 1;
         let n = worldgen_long(&mut s0, &mut s1) | 1;
         for (block_x, block_z, mask, jump) in &self.chunks {
-            let decoration = (*block_x as i64)
+            let decoration = i64::from(*block_x)
                 .wrapping_mul(m)
-                .wrapping_add((*block_z as i64).wrapping_mul(n))
+                .wrapping_add(i64::from(*block_z).wrapping_mul(n))
                 ^ world_seed;
             let feature = decoration
                 .wrapping_add(STRONGHOLD_STRUCTURE_INDEX)
                 .wrapping_add(10000 * STRONGHOLD_STEP);
             let (a, b) = seeded(feature);
-            let v = jump.apply(a as u128 | (b as u128) << 64);
+            let v = jump.apply(u128::from(a) | u128::from(b) << 64);
             let (mut a, mut b) = (v as u64, (v >> 64) as u64);
             let last = 15 - mask.leading_zeros();
             for l in 0..=last {
@@ -249,6 +254,7 @@ impl PortalCheck {
 mod tests {
     use super::*;
     use crate::rng::WorldgenRandom;
+    use assert2::assert;
 
     const KNOWN_SEED: i64 = -4009611042014201934;
 
@@ -265,12 +271,15 @@ mod tests {
     fn jump_matches_stepping() {
         for draws in [0u32, 1, 2, 3, 17, 760, 4095, 10_000] {
             let (mut a, mut b) = seeded(123456789);
-            let start = a as u128 | (b as u128) << 64;
+            let start = u128::from(a) | u128::from(b) << 64;
             for _ in 0..draws {
                 (_, a, b) = step(a, b);
             }
             let jumped = Jump::for_draws(draws).apply(start);
-            assert_eq!(jumped, a as u128 | (b as u128) << 64, "draws={draws}");
+            assert!(
+                jumped == u128::from(a) | u128::from(b) << 64,
+                "draws={draws}"
+            );
         }
     }
 
@@ -299,13 +308,13 @@ mod tests {
                 rng.next_float();
             }
             let expected = rng.next_float() > 0.9 && rng.next_float() > 0.9;
-            assert_eq!(check.all_eyes(seed), expected, "seed={seed}");
+            assert!(check.all_eyes(seed) == expected, "seed={seed}");
         }
     }
 
     #[test]
     fn scan_finds_known_seed_among_all_high_bits() {
         let hits = known_portal().scan_high_bits(KNOWN_SEED as u64 & 0xFFFF_FFFF_FFFF);
-        assert_eq!(hits, vec![KNOWN_SEED]);
+        assert!(hits == vec![KNOWN_SEED]);
     }
 }

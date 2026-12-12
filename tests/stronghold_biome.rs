@@ -3,6 +3,12 @@
 //! About 70% of the recorded strongholds sit away from their ring position, so an exact match
 //! needs the right climate noise, parameter list, preferred set and reservoir draws.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "fixture loading should fail loudly"
+)]
+
 use std::time::{Duration, Instant};
 
 use assert2::{assert, check};

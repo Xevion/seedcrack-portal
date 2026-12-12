@@ -27,7 +27,7 @@ impl LegacyRandom {
         self.seed = ((seed as u64) ^ LCG_MULTIPLIER) & LCG_MODULUS_MASK;
     }
 
-    /// Core LCG step - mirrors LegacyRandomSource.next()
+    /// Core LCG step - mirrors `LegacyRandomSource.next()`
     #[inline]
     fn next(&mut self, bits: u32) -> i32 {
         // Replicates LegacyRandomSource.java:43-49
@@ -53,15 +53,15 @@ impl LegacyRandom {
 
     pub fn next_long(&mut self) -> i64 {
         // Replicates BitRandomSource.java:52-55
-        let high = self.next(32) as i64;
-        let low = self.next(32) as i64;
+        let high = i64::from(self.next(32));
+        let low = i64::from(self.next(32));
         (high << 32) + low
     }
 
     pub fn next_double(&mut self) -> f64 {
         // Replicates BitRandomSource.java:57-59
-        let high = self.next(26) as i64;
-        let low = self.next(27) as i64;
+        let high = i64::from(self.next(26));
+        let low = i64::from(self.next(27));
         ((high << 27) + low) as f64 * 1.1102230246251565e-16_f64
     }
 }
@@ -72,7 +72,7 @@ impl LegacyRandom {
     pub fn next_int_bounded(&mut self, bound: i32) -> i32 {
         debug_assert!(bound > 0);
         if bound & (bound - 1) == 0 {
-            return ((bound as i64 * self.next(31) as i64) >> 31) as i32;
+            return ((i64::from(bound) * i64::from(self.next(31))) >> 31) as i32;
         }
         loop {
             let bits = self.next(31);
@@ -93,11 +93,17 @@ impl LegacyRandom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use assert2::assert;
 
-    /// (seed, internal_seed, three nextInt, then three nextFloat), from java.util.Random.
+    const EPSILON: f32 = 1e-6;
+
+    /// (seed, `internal_seed`, three nextInt, then three nextFloat), from java.util.Random.
     type TestVector = (i64, u64, i32, i32, i32, f32, f32, f32);
 
-    #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
+    #[expect(
+        clippy::excessive_precision,
+        reason = "vectors are Java's printed floats, kept verbatim"
+    )]
     const TEST_VECTORS: &[TestVector] = &[
         (
             0,
@@ -235,10 +241,9 @@ mod tests {
     fn test_seed_initialization() {
         for &(seed, expected_internal, ..) in TEST_VECTORS {
             let rng = LegacyRandom::new(seed);
-            assert_eq!(
-                rng.seed, expected_internal,
-                "Seed initialization failed for seed {}",
-                seed
+            assert!(
+                rng.seed == expected_internal,
+                "Seed initialization failed for seed {seed}"
             );
         }
     }
@@ -247,16 +252,14 @@ mod tests {
     fn test_next_int() {
         for &(seed, _, n1, n2, n3, ..) in TEST_VECTORS {
             let mut rng = LegacyRandom::new(seed);
-            assert_eq!(rng.next_int(), n1, "nextInt(1) failed for seed {}", seed);
-            assert_eq!(rng.next_int(), n2, "nextInt(2) failed for seed {}", seed);
-            assert_eq!(rng.next_int(), n3, "nextInt(3) failed for seed {}", seed);
+            assert!(rng.next_int() == n1, "nextInt(1) failed for seed {seed}");
+            assert!(rng.next_int() == n2, "nextInt(2) failed for seed {seed}");
+            assert!(rng.next_int() == n3, "nextInt(3) failed for seed {seed}");
         }
     }
 
     #[test]
     fn test_next_float() {
-        const EPSILON: f32 = 1e-6;
-
         for &(seed, _, _, _, _, f1, f2, f3) in TEST_VECTORS {
             let mut rng = LegacyRandom::new(seed);
 
@@ -271,31 +274,25 @@ mod tests {
 
             assert!(
                 (actual_f1 - f1).abs() < EPSILON,
-                "nextFloat(1) failed for seed {}: expected {}, got {}",
-                seed,
-                f1,
-                actual_f1
+                "nextFloat(1) failed for seed {seed}: expected {f1}, got {actual_f1}"
             );
             assert!(
                 (actual_f2 - f2).abs() < EPSILON,
-                "nextFloat(2) failed for seed {}: expected {}, got {}",
-                seed,
-                f2,
-                actual_f2
+                "nextFloat(2) failed for seed {seed}: expected {f2}, got {actual_f2}"
             );
             assert!(
                 (actual_f3 - f3).abs() < EPSILON,
-                "nextFloat(3) failed for seed {}: expected {}, got {}",
-                seed,
-                f3,
-                actual_f3
+                "nextFloat(3) failed for seed {seed}: expected {f3}, got {actual_f3}"
             );
         }
     }
 
     #[test]
     fn test_seed_0_sequence() {
-        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
+        #[expect(
+            clippy::excessive_precision,
+            reason = "vectors are Java's printed floats, kept verbatim"
+        )]
         let expected: [f32; 20] = [
             0.730967760,
             0.831440985,
@@ -319,24 +316,23 @@ mod tests {
             0.175976753,
         ];
 
-        const EPSILON: f32 = 1e-6;
         let mut rng = LegacyRandom::new(0);
 
         for (i, &expected_val) in expected.iter().enumerate() {
             let actual = rng.next_float();
             assert!(
                 (actual - expected_val).abs() < EPSILON,
-                "Seed 0 sequence mismatch at position {}: expected {}, got {}",
-                i,
-                expected_val,
-                actual
+                "Seed 0 sequence mismatch at position {i}: expected {expected_val}, got {actual}"
             );
         }
     }
 
     #[test]
     fn test_seed_1_sequence() {
-        #[allow(clippy::excessive_precision)] // Test vectors must match Java output exactly
+        #[expect(
+            clippy::excessive_precision,
+            reason = "vectors are Java's printed floats, kept verbatim"
+        )]
         let expected: [f32; 8] = [
             0.730878174,
             0.100473166,
@@ -348,17 +344,13 @@ mod tests {
             0.658867180,
         ];
 
-        const EPSILON: f32 = 1e-6;
         let mut rng = LegacyRandom::new(1);
 
         for (i, &expected_val) in expected.iter().enumerate() {
             let actual = rng.next_float();
             assert!(
                 (actual - expected_val).abs() < EPSILON,
-                "Seed 1 sequence mismatch at position {}: expected {}, got {}",
-                i,
-                expected_val,
-                actual
+                "Seed 1 sequence mismatch at position {i}: expected {expected_val}, got {actual}"
             );
         }
     }

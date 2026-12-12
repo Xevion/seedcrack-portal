@@ -52,9 +52,9 @@ pub fn generate_stronghold_positions(world_seed: i64) -> Vec<ChunkPos> {
     for i in 0..STRONGHOLD_COUNT {
         // Calculate distance from origin
         // Formula: 4 * distance + distance * ringIndex * 6 + randomOffset
-        let distance = 4.0 * STRONGHOLD_DISTANCE as f64
-            + STRONGHOLD_DISTANCE as f64 * current_ring_index as f64 * 6.0
-            + (rng.next_double() - 0.5) * (STRONGHOLD_DISTANCE as f64 * 2.5);
+        let distance = 4.0 * f64::from(STRONGHOLD_DISTANCE)
+            + f64::from(STRONGHOLD_DISTANCE) * f64::from(current_ring_index) * 6.0
+            + (rng.next_double() - 0.5) * (f64::from(STRONGHOLD_DISTANCE) * 2.5);
 
         let chunk_x = java_round(angle.cos() * distance) as i32;
         let chunk_z = java_round(angle.sin() * distance) as i32;
@@ -65,7 +65,7 @@ pub fn generate_stronghold_positions(world_seed: i64) -> Vec<ChunkPos> {
         rng.next_long();
 
         // Advance angle for next stronghold in ring
-        angle += (std::f64::consts::PI * 2.0) / strongholds_per_ring as f64;
+        angle += (std::f64::consts::PI * 2.0) / f64::from(strongholds_per_ring);
 
         strongholds_in_current_ring += 1;
         if strongholds_in_current_ring >= strongholds_per_ring {
@@ -107,12 +107,13 @@ pub fn calculate_large_feature_seed(world_seed: i64, chunk_x: i32, chunk_z: i32)
 
     // Java: (long)chunkX * m ^ (long)chunkZ * n ^ worldSeed
     // XOR operator has lower precedence than multiplication in Java
-    ((chunk_x as i64).wrapping_mul(m) ^ (chunk_z as i64).wrapping_mul(n)) ^ world_seed
+    (i64::from(chunk_x).wrapping_mul(m) ^ i64::from(chunk_z).wrapping_mul(n)) ^ world_seed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use assert2::assert;
 
     #[test]
     fn test_large_feature_seed_derivation() {
@@ -125,16 +126,13 @@ mod tests {
         ];
 
         for (world_seed, chunk_x, chunk_z, expected) in test_cases {
-            assert_eq!(
-                calculate_large_feature_seed(world_seed, chunk_x, chunk_z),
-                expected
-            );
+            assert!(calculate_large_feature_seed(world_seed, chunk_x, chunk_z) == expected);
         }
     }
 
     #[test]
     fn test_chunk_to_block_conversion() {
         let (block_x, block_z) = ChunkPos::new(10, -5).to_block_pos();
-        assert_eq!((block_x, block_z), (168, -72));
+        assert!((block_x, block_z) == (168, -72));
     }
 }
