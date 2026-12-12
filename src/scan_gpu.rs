@@ -6,11 +6,12 @@
 //! Stage 2 runs the exact check on the survivors, which each warp first packs into a list so
 //! that its lanes all have work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaContext, CudaModule, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
+    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PinnedHostSlice,
+    PushKernelArg,
 };
 use cudarc::nvrtc::CompileError;
 use snafu::{ResultExt, Snafu};
@@ -410,17 +411,69 @@ pub enum GpuError {
     },
 }
 
-/// `m` and `n` of every world seed of a launch, indexed `slot * 65,536 + high`.
-struct SeedTables {
-    m: CudaSlice<i64>,
-    n: CudaSlice<i64>,
+/// Launches enqueued at once: one runs while the next waits behind it.
+const IN_FLIGHT: usize = 2;
+
+/// The buffers a launch writes, reused by later launches: allocating them takes longer than a
+/// launch.
+struct Slot {
+    /// `m` and `n` of every world seed of a launch, indexed `slot * 65,536 + high`.
+    seed_m: CudaSlice<i64>,
+    seed_n: CudaSlice<i64>,
+    hit_count: CudaSlice<u32>,
+    hit_job: CudaSlice<u32>,
+    hit_high: CudaSlice<u32>,
+    host_count: PinnedHostSlice<u32>,
+    host_job: PinnedHostSlice<u32>,
+    host_high: PinnedHostSlice<u32>,
+}
+
+/// A launch's uploaded inputs, kept alive until it finishes.
+struct Inputs {
+    seeds: CudaSlice<u64>,
+    low48: CudaSlice<u64>,
+    job_slot: CudaSlice<u32>,
+    req_start: CudaSlice<u32>,
+    block_x: CudaSlice<i32>,
+    block_z: CudaSlice<i32>,
+    mask: CudaSlice<u32>,
+    req_jump: CudaSlice<u32>,
+    jump_cols: CudaSlice<u64>,
+}
+
+/// Jobs `start..end` of a batch, enqueued on the device.
+struct Launch {
+    start: usize,
+    end: usize,
+    slot: Slot,
+    _inputs: Inputs,
+}
+
+/// A submitted batch and the candidates of its finished launches.
+struct Queued {
+    batch: JobBatch,
+    /// The first job not yet launched.
+    next: usize,
+    in_flight: usize,
+    found: Vec<Candidate>,
+}
+
+/// Uploads, kernels and downloads each run on their own stream, so a launch's uploads and the
+/// previous launch's hit download overlap the kernels.
+struct Device {
+    ctx: Arc<CudaContext>,
+    seed_kernel: CudaFunction,
+    scan_kernel: CudaFunction,
+    upload: Arc<CudaStream>,
+    compute: Arc<CudaStream>,
+    download: Arc<CudaStream>,
 }
 
 pub struct GpuScanner {
-    ctx: Arc<CudaContext>,
-    module: Arc<CudaModule>,
-    /// Kept between launches: allocating the tables takes longer than filling them.
-    seed_tables: Option<SeedTables>,
+    device: Device,
+    idle: Vec<Slot>,
+    in_flight: VecDeque<Launch>,
+    queued: VecDeque<Queued>,
 }
 
 impl GpuScanner {
@@ -431,10 +484,28 @@ impl GpuScanner {
         );
         let ptx = cudarc::nvrtc::compile_ptx(source).context(gpu_error::Compile)?;
         let module = ctx.load_module(ptx).context(gpu_error::Load)?;
-        Ok(Self {
+        let stream = |ctx: &Arc<CudaContext>| {
+            ctx.new_stream().context(gpu_error::Device {
+                doing: "creating streams",
+            })
+        };
+        let device = Device {
+            seed_kernel: module
+                .load_function("seed_kernel")
+                .context(gpu_error::Load)?,
+            scan_kernel: module
+                .load_function("scan_kernel")
+                .context(gpu_error::Load)?,
+            upload: stream(&ctx)?,
+            compute: stream(&ctx)?,
+            download: stream(&ctx)?,
             ctx,
-            module,
-            seed_tables: None,
+        };
+        Ok(Self {
+            device,
+            idle: Vec::new(),
+            in_flight: VecDeque::new(),
+            queued: VecDeque::new(),
         })
     }
 
@@ -442,125 +513,182 @@ impl GpuScanner {
         CudaContext::new(0).is_ok()
     }
 
-    /// Candidates for every layout in the batch; a launch whose hits overflow is rescanned in halves.
-    pub fn scan(&mut self, batch: &JobBatch) -> Result<Vec<Candidate>, GpuError> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        while start < batch.len() {
-            let end = launch_end(&batch.low48, start);
-            self.scan_range(batch, start, end, &mut out)?;
-            start = end;
-        }
-        Ok(out)
+    /// Candidates for every layout in the batch, with no other batch submitted.
+    pub fn scan(&mut self, batch: JobBatch) -> Result<Vec<Candidate>, GpuError> {
+        assert!(self.queued.is_empty(), "scan waits for its own batch only");
+        self.submit(batch)?;
+        Ok(self.finish()?.map(|(_, found)| found).unwrap_or_default())
     }
 
-    /// The tables filled for `seeds`, taken out of the scanner until the launch using them is done.
-    fn seed_tables(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        seeds: &[u64],
-    ) -> Result<SeedTables, GpuError> {
-        let device = |doing| gpu_error::Device { doing };
-        let seed_low48 = stream
-            .clone_htod(seeds)
-            .context(device("uploading seeds"))?;
-        let table_len = seeds.len() * HIGH_VALUES as usize;
-        let mut tables = match self.seed_tables.take() {
-            Some(tables) if tables.m.len() >= table_len => tables,
-            outgrown => {
-                drop(outgrown);
-                let capacity = seeds.len().next_power_of_two() * HIGH_VALUES as usize;
-                let allocating = device("allocating seed tables");
-                // SAFETY: the seed kernel below writes every entry a scan of `seeds` reads
-                unsafe {
-                    SeedTables {
-                        m: stream.alloc(capacity).context(allocating)?,
-                        n: stream.alloc(capacity).context(allocating)?,
-                    }
-                }
+    /// Queues a batch for scanning and starts its first launches if the device has room.
+    pub fn submit(&mut self, batch: JobBatch) -> Result<(), GpuError> {
+        self.queued.push_back(Queued {
+            batch,
+            next: 0,
+            in_flight: 0,
+            found: Vec::new(),
+        });
+        self.fill()
+    }
+
+    /// The oldest submitted batch and its candidates, once all its launches are done.
+    pub fn finish(&mut self) -> Result<Option<(JobBatch, Vec<Candidate>)>, GpuError> {
+        loop {
+            let Some(oldest) = self.queued.front_mut() else {
+                return Ok(None);
+            };
+            if oldest.in_flight == 0 && oldest.next == oldest.batch.len() {
+                let done = self.queued.pop_front().map(|q| (q.batch, q.found));
+                return Ok(done);
             }
-        };
-        let seed_kernel = self
-            .module
-            .load_function("seed_kernel")
-            .context(gpu_error::Load)?;
-        let seed_config = LaunchConfig {
-            grid_dim: (HIGH_VALUES / SEED_THREADS, seeds.len() as u32, 1),
-            block_dim: (SEED_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: the tables hold at least seeds.len() * 65,536 entries, one per (block.y, thread) pair
-        unsafe {
-            stream
-                .launch_builder(&seed_kernel)
-                .arg(&seed_low48)
-                .arg(&mut tables.m)
-                .arg(&mut tables.n)
-                .launch(seed_config)
-                .context(gpu_error::Device {
-                    doing: "launching the seed kernel",
-                })?;
+            // Launches start in submission order, so the oldest in flight is the oldest batch's
+            #[expect(clippy::expect_used, reason = "queue invariant")]
+            let launch = self
+                .in_flight
+                .pop_front()
+                .expect("a batch with jobs left has a launch in flight");
+            let slot = self
+                .device
+                .complete(&oldest.batch, launch, &mut oldest.found)?;
+            oldest.in_flight -= 1;
+            self.idle.push(slot);
+            self.fill()?;
         }
-
-        Ok(tables)
     }
 
-    fn scan_range(
-        &mut self,
+    /// Enqueues launches of the queued batches until `IN_FLIGHT` are on the device.
+    fn fill(&mut self) -> Result<(), GpuError> {
+        while self.in_flight.len() < IN_FLIGHT {
+            let Some(queued) = self.queued.iter_mut().find(|q| q.next < q.batch.len()) else {
+                break;
+            };
+            let start = queued.next;
+            let end = launch_end(&queued.batch.low48, start);
+            let slot = match self.idle.pop() {
+                Some(slot) => slot,
+                None => self.device.new_slot()?,
+            };
+            let launch = self.device.enqueue(&queued.batch, start, end, slot)?;
+            queued.next = end;
+            queued.in_flight += 1;
+            self.in_flight.push_back(launch);
+        }
+        Ok(())
+    }
+}
+
+impl Device {
+    fn new_slot(&self) -> Result<Slot, GpuError> {
+        let allocating = gpu_error::Device {
+            doing: "allocating launch buffers",
+        };
+        let hits = MAX_HITS as usize;
+        let pinned = |len| {
+            // SAFETY: a download fills the buffer before it is read
+            unsafe { self.ctx.alloc_pinned_with_flags::<u32>(len, 0) }.context(allocating)
+        };
+        Ok(Slot {
+            seed_m: self.compute.null().context(allocating)?,
+            seed_n: self.compute.null().context(allocating)?,
+            hit_count: self.compute.alloc_zeros(1).context(allocating)?,
+            hit_job: self.compute.alloc_zeros(hits).context(allocating)?,
+            hit_high: self.compute.alloc_zeros(hits).context(allocating)?,
+            host_count: pinned(1)?,
+            host_job: pinned(hits)?,
+            host_high: pinned(hits)?,
+        })
+    }
+
+    /// Uploads jobs `start..end` and the seeds they belong to.
+    fn upload_inputs(
+        &self,
         batch: &JobBatch,
         start: usize,
         end: usize,
-        out: &mut Vec<Candidate>,
-    ) -> Result<(), GpuError> {
-        let stream = self.ctx.default_stream();
+    ) -> Result<Inputs, GpuError> {
         let req_lo = batch.req_start[start] as usize;
         let req_hi = batch.req_start[end] as usize;
         let starts: Vec<u32> = batch.req_start[start..=end]
             .iter()
             .map(|s| s - req_lo as u32)
             .collect();
-
-        let upload = gpu_error::Device {
-            doing: "uploading layouts",
-        };
         let (seeds, slots) = seed_slots(&batch.low48[start..end]);
-        let low48 = stream
-            .clone_htod(&batch.low48[start..end])
-            .context(upload)?;
-        let job_slot = stream.clone_htod(&slots).context(upload)?;
-        let req_start = stream.clone_htod(&starts).context(upload)?;
-        let block_x = stream
-            .clone_htod(&batch.req_block_x[req_lo..req_hi])
-            .context(upload)?;
-        let block_z = stream
-            .clone_htod(&batch.req_block_z[req_lo..req_hi])
-            .context(upload)?;
-        let mask = stream
-            .clone_htod(&batch.req_mask[req_lo..req_hi])
-            .context(upload)?;
         let (offsets, jump_index) = jump_slots(&batch.req_offset[req_lo..req_hi]);
         let jump_words: Vec<u64> = offsets
             .iter()
             .flat_map(|&draws| Jump::cached(draws).words().collect::<Vec<_>>())
             .collect();
-        let req_jump = stream.clone_htod(&jump_index).context(upload)?;
-        let jump_cols = stream.clone_htod(&jump_words).context(upload)?;
-        let alloc = gpu_error::Device {
-            doing: "allocating hit buffers",
-        };
-        let mut hit_count = stream.alloc_zeros::<u32>(1).context(alloc)?;
-        let mut hit_job = stream
-            .alloc_zeros::<u32>(MAX_HITS as usize)
-            .context(alloc)?;
-        let mut hit_high = stream
-            .alloc_zeros::<u32>(MAX_HITS as usize)
-            .context(alloc)?;
-        let seed_tables = self.seed_tables(&stream, &seeds)?;
 
-        let kernel = self
-            .module
-            .load_function("scan_kernel")
-            .context(gpu_error::Load)?;
+        let upload = gpu_error::Device {
+            doing: "uploading layouts",
+        };
+        let inputs = Inputs {
+            seeds: self.upload.clone_htod(&seeds).context(upload)?,
+            low48: self
+                .upload
+                .clone_htod(&batch.low48[start..end])
+                .context(upload)?,
+            job_slot: self.upload.clone_htod(&slots).context(upload)?,
+            req_start: self.upload.clone_htod(&starts).context(upload)?,
+            block_x: self
+                .upload
+                .clone_htod(&batch.req_block_x[req_lo..req_hi])
+                .context(upload)?,
+            block_z: self
+                .upload
+                .clone_htod(&batch.req_block_z[req_lo..req_hi])
+                .context(upload)?,
+            mask: self
+                .upload
+                .clone_htod(&batch.req_mask[req_lo..req_hi])
+                .context(upload)?,
+            req_jump: self.upload.clone_htod(&jump_index).context(upload)?,
+            jump_cols: self.upload.clone_htod(&jump_words).context(upload)?,
+        };
+        Ok(inputs)
+    }
+
+    /// Uploads jobs `start..end`, then enqueues their seed tables, scan and hit download.
+    fn enqueue(
+        &self,
+        batch: &JobBatch,
+        start: usize,
+        end: usize,
+        mut slot: Slot,
+    ) -> Result<Launch, GpuError> {
+        let inputs = self.upload_inputs(batch, start, end)?;
+        let seeds = inputs.seeds.len();
+        let table_len = seeds * HIGH_VALUES as usize;
+        if slot.seed_m.len() < table_len {
+            let capacity = seeds.next_power_of_two() * HIGH_VALUES as usize;
+            let allocating = gpu_error::Device {
+                doing: "allocating seed tables",
+            };
+            // SAFETY: the seed kernel below writes every entry a scan of `seeds` reads
+            unsafe {
+                slot.seed_m = self.compute.alloc(capacity).context(allocating)?;
+                slot.seed_n = self.compute.alloc(capacity).context(allocating)?;
+            }
+        }
+        let launching = |doing| gpu_error::Device { doing };
+        self.compute
+            .memset_zeros(&mut slot.hit_count)
+            .context(launching("clearing the hit count"))?;
+        let seed_config = LaunchConfig {
+            grid_dim: (HIGH_VALUES / SEED_THREADS, seeds as u32, 1),
+            block_dim: (SEED_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: the tables hold at least seeds * 65,536 entries, one per (block.y, thread) pair
+        unsafe {
+            self.compute
+                .launch_builder(&self.seed_kernel)
+                .arg(&inputs.seeds)
+                .arg(&mut slot.seed_m)
+                .arg(&mut slot.seed_n)
+                .launch(seed_config)
+                .context(launching("launching the seed kernel"))?;
+        }
         let config = LaunchConfig {
             grid_dim: ((end - start) as u32, 1, 1),
             block_dim: (THREADS_PER_BLOCK, 1, 1),
@@ -568,52 +696,76 @@ impl GpuScanner {
         };
         let max_hits = MAX_HITS;
         unsafe {
-            stream
-                .launch_builder(&kernel)
-                .arg(&low48)
-                .arg(&job_slot)
-                .arg(&seed_tables.m)
-                .arg(&seed_tables.n)
-                .arg(&req_start)
-                .arg(&block_x)
-                .arg(&block_z)
-                .arg(&mask)
-                .arg(&req_jump)
-                .arg(&jump_cols)
-                .arg(&mut hit_count)
-                .arg(&mut hit_job)
-                .arg(&mut hit_high)
+            self.compute
+                .launch_builder(&self.scan_kernel)
+                .arg(&inputs.low48)
+                .arg(&inputs.job_slot)
+                .arg(&slot.seed_m)
+                .arg(&slot.seed_n)
+                .arg(&inputs.req_start)
+                .arg(&inputs.block_x)
+                .arg(&inputs.block_z)
+                .arg(&inputs.mask)
+                .arg(&inputs.req_jump)
+                .arg(&inputs.jump_cols)
+                .arg(&mut slot.hit_count)
+                .arg(&mut slot.hit_job)
+                .arg(&mut slot.hit_high)
                 .arg(&max_hits)
                 .launch(config)
-                .context(gpu_error::Device {
-                    doing: "launching the scan kernel",
-                })?;
+                .context(launching("launching the scan kernel"))?;
         }
+        let download = launching("downloading hits");
+        self.download
+            .memcpy_dtoh(&slot.hit_count, &mut slot.host_count)
+            .context(download)?;
+        self.download
+            .memcpy_dtoh(&slot.hit_job, &mut slot.host_job)
+            .context(download)?;
+        self.download
+            .memcpy_dtoh(&slot.hit_high, &mut slot.host_high)
+            .context(download)?;
+        Ok(Launch {
+            start,
+            end,
+            slot,
+            _inputs: inputs,
+        })
+    }
 
+    /// Waits for a launch and adds its candidates to `out`; a launch whose hits overflow is
+    /// rescanned in halves. Returns the launch's buffers for reuse.
+    fn complete(
+        &self,
+        batch: &JobBatch,
+        launch: Launch,
+        out: &mut Vec<Candidate>,
+    ) -> Result<Slot, GpuError> {
+        let Launch {
+            start, end, slot, ..
+        } = launch;
         let download = gpu_error::Device {
             doing: "downloading hits",
         };
-        // The download waits for the scan kernel, the last reader of the tables
-        let count = stream.clone_dtoh(&hit_count).context(download)?[0];
-        self.seed_tables = Some(seed_tables);
+        // The pinned buffers' events block the thread instead of spinning
+        let count = slot.host_count.as_slice().context(download)?[0];
         if count > MAX_HITS {
             // One layout hits at most 65,536 times, so halving always ends
             let mid = start + (end - start) / 2;
-            self.scan_range(batch, start, mid, out)?;
-            return self.scan_range(batch, mid, end, out);
+            let slot = self.complete(batch, self.enqueue(batch, start, mid, slot)?, out)?;
+            return self.complete(batch, self.enqueue(batch, mid, end, slot)?, out);
         }
         let count = count as usize;
-        if count == 0 {
-            return Ok(());
+        if count > 0 {
+            let jobs = slot.host_job.as_slice().context(download)?;
+            let highs = slot.host_high.as_slice().context(download)?;
+            out.extend(hit_candidates(
+                &batch.meta[start..end],
+                &jobs[..count],
+                &highs[..count],
+            ));
         }
-        let jobs = stream.clone_dtoh(&hit_job).context(download)?;
-        let highs = stream.clone_dtoh(&hit_high).context(download)?;
-        out.extend(hit_candidates(
-            &batch.meta[start..end],
-            &jobs[..count],
-            &highs[..count],
-        ));
-        Ok(())
+        Ok(slot)
     }
 }
 
@@ -726,7 +878,7 @@ mod tests {
             batch.push_low48(low48, eyes, MAX_PICK);
             cpu.extend(scan_low48_eyes(low48, eyes, MAX_PICK).0);
         }
-        let gpu = scanner.scan(&batch).unwrap();
+        let gpu = scanner.scan(batch).unwrap();
         let hits = cpu.len();
         assert!(hits > 0);
         assert!(sorted(gpu) == sorted(cpu));
@@ -746,7 +898,7 @@ mod tests {
         let mut scanner = GpuScanner::new().expect("CUDA device");
         let mut batch = JobBatch::default();
         batch.push_low48(KNOWN_SEED as u64 & ((1 << LOW_BITS) - 1), 12, MAX_PICK);
-        assert!(sorted(scanner.scan(&batch).unwrap()) == vec![(KNOWN_SEED, 0)]);
+        assert!(sorted(scanner.scan(batch).unwrap()) == vec![(KNOWN_SEED, 0)]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! `scan` command: drives `portal_scan` over a range of low-48-bit seeds with checkpointing.
 
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -9,7 +10,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 use seedcrack::biome::{DataError, MAX_PICK, StrongholdFinder};
 use seedcrack::portal_scan::{Candidate, LOW_BITS, scan_low48_eyes};
-use seedcrack::scan_gpu::{GpuError, GpuScanner, JobBatch, MAX_SEEDS_PER_LAUNCH};
+use seedcrack::scan_gpu::{GpuError, GpuScanner, JobBatch};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu};
 
@@ -205,7 +206,7 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
         .build()
         .context(scan_error::ThreadPool)?;
     let block = if gpu.is_some() {
-        block_seeds(GPU_BLOCK_LAYOUTS, max_pick).min(MAX_SEEDS_PER_LAUNCH as u64)
+        block_seeds(GPU_BLOCK_LAYOUTS, max_pick)
     } else {
         block_seeds(
             (threads as u64 * 4).max(8) * STRONGHOLDS_PER_WORLD,
@@ -261,15 +262,7 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
             }
         });
 
-        for (hi, work) in rx {
-            let (mut found, layouts) = match (work, &mut gpu) {
-                (Work::Layouts(batch), Some(gpu)) => (
-                    gpu.scan(&batch).context(scan_error::Gpu)?,
-                    batch.len() as u64,
-                ),
-                (Work::Found(found, layouts), _) => (found, layouts),
-                (Work::Layouts(_), None) => unreachable!("layouts are only built for the GPU"),
-            };
+        let mut record = |hi: u64, mut found: Vec<Candidate>, layouts: u64| {
             found.sort_by_key(|c| (c.world_seed, c.stronghold_index));
             let shifted = if check_biome {
                 let (kept, shifted) = split_shifted(pool, found);
@@ -310,6 +303,33 @@ pub fn run_scan(options: &ScanOptions) -> Result<(), ScanError> {
                 total_candidates,
                 total_shifted
             );
+            Ok::<(), ScanError>(())
+        };
+
+        // Where each batch on the GPU ends; a batch is submitted before the one ahead is awaited
+        let mut on_gpu = VecDeque::new();
+        for (hi, work) in rx {
+            match (work, &mut gpu) {
+                (Work::Layouts(batch), Some(gpu)) => {
+                    on_gpu.push_back(hi);
+                    gpu.submit(batch).context(scan_error::Gpu)?;
+                    if on_gpu.len() > 1
+                        && let Some((batch, found)) = gpu.finish().context(scan_error::Gpu)?
+                        && let Some(hi) = on_gpu.pop_front()
+                    {
+                        record(hi, found, batch.len() as u64)?;
+                    }
+                }
+                (Work::Found(found, layouts), _) => record(hi, found, layouts)?,
+                (Work::Layouts(_), None) => unreachable!("layouts are only built for the GPU"),
+            }
+        }
+        if let Some(gpu) = &mut gpu {
+            while let Some((batch, found)) = gpu.finish().context(scan_error::Gpu)?
+                && let Some(hi) = on_gpu.pop_front()
+            {
+                record(hi, found, batch.len() as u64)?;
+            }
         }
         Ok(())
     })?;

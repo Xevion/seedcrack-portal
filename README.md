@@ -100,7 +100,7 @@ What the tests pin down:
 
 - Probability a given portal has 12 eyes: 1 in 10^12. About 38% of the scanned layouts sit at the stronghold's real start chunk (15,057 of 39,743 seven-eye candidates), and the draw offset is exact only when no earlier piece crosses the portal chunk (an upper bound otherwise), so expect roughly 3 x 10^12 portal checks per hit.
 - CPU: about 200M portal checks/s on 16 threads
-- GPU (GTX 1080 Ti): about 15G portal checks/s at the default `--max-pick`. The kernel filters on 30 bits of the first eye roll before the exact check and reaches 17G alone; the rest goes to the per-seed tables of decoration multipliers, which about 8 layouts share instead of 128. Selecting strongholds and generating layouts keeps about 6 CPU threads busy.
+- GPU (GTX 1080 Ti): about 17G portal checks/s at the default `--max-pick`, bounded by the kernel, which filters on 30 bits of the first eye roll before the exact check. About 9% of GPU time goes to the per-seed tables of decoration multipliers, which about 8 layouts share instead of 128. Selecting strongholds and generating layouts needs about 4 CPU cores to keep up.
 
 ### Predicting the start chunk
 
@@ -112,15 +112,18 @@ An early pick needs fewer preferred quarts in a row, so the prediction is real m
 
 | `--max-pick` | Strongholds scanned | Predicted start is real | Portal checks/s | Real 12-eye portals per GPU-second, relative |
 | --- | --- | --- | --- | --- |
-| ring chunk, no prediction | all | 12.3% | 16.9G | 1.0 |
-| 3248 (every stronghold) | all | 21.8% | 17.3G | 1.8 |
-| 1023 | 32% | 29.9% | 16.9G | 2.4 |
-| 511 | 16% | 33.2% | 16.5G | 2.6 |
-| 316 | 9.8% | 35.3% | 16.0G | 2.7 |
-| 200 (default) | 6.2% | 37.9% | 15.4G | 2.8 |
-| 100 | 3.1% | 41.7% | 13.9G | 2.8 |
+| ring chunk, no prediction | all | 12.3% | 19.3G | 1.0 |
+| 3248 (every stronghold) | all | 21.8% | 19.3G | 1.8 |
+| 1023 | 32% | 29.9% | 18.9G | 2.4 |
+| 511 | 16% | 33.2% | 18.4G | 2.6 |
+| 316 | 9.8% | 35.3% | 17.9G | 2.7 |
+| 200 (default) | 6.2% | 37.9% | 17.1G | 2.7 |
+| 100 | 3.1% | 41.7% | 15.4G | 2.7 |
+| 63 | 2.0% | 45.9% | 13.9G | 2.7 |
+| 31 | 1.0% | 53.6% | 12.3G | 2.8 |
+| 15 | 0.5% | 58.8% | 10.9G | 2.7 |
 
-The share of real predictions is measured on about 39,000 seven-eye candidates per row, each confirmed with the full biome search (the 3248 row on 61,440 placements). The rate falls with the limit because fewer layouts of a low-48-bit seed share that seed's tables on the GPU, and selecting strongholds costs more CPU per layout. The two effects cancel between about 100 and 300, and the default sits in that range.
+The share of real predictions is measured on about 39,000 seven-eye candidates per row, each confirmed with the full biome search (the 3248 row on 61,440 placements, the 63, 31 and 15 rows on every stronghold they select in 40,000 seeds). The ring row's rate is the 3248 row's, since both scan 128 layouts per seed. The rate falls with the limit because fewer layouts of a low-48-bit seed share that seed's tables on the GPU. The two effects cancel from about 15 to 300, within the 3% the rates vary between runs, and the default sits in that range.
 
 ## References
 
