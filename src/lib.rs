@@ -12,9 +12,10 @@ pub mod reverse_gpu;
 pub mod reverse_searcher;
 pub mod rng;
 pub mod stronghold;
+pub mod stronghold_gen;
 
 // Re-export commonly used types for convenience
 pub use reverse::{find_world_seeds, WorldSeedMatch};
 pub use reverse_searcher::{ReverseResult, ReverseSearcher};
-pub use rng::{LegacyRandom, Xoroshiro128PlusPlus};
+pub use rng::{LegacyRandom, WorldgenRandom, Xoroshiro128PlusPlus};
 pub use stronghold::{derive_portal_seed, generate_stronghold_positions, ChunkPos};

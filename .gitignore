@@ -53,3 +53,6 @@ Thumbs.db
 # Added by cargo
 
 /target
+
+# Python
+__pycache__/

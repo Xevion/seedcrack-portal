@@ -1,0 +1,806 @@
+//! Stronghold layout generation (Minecraft 1.21.11) and portal room eye requirements.
+//!
+//! Ports `StrongholdStructure.generatePieces` and the piece selection, collision and child logic of
+//! `StrongholdPieces`, plus the number of Xoroshiro draws each piece's `postProcess` consumes in a
+//! chunk so the portal room's eye rolls can be located in that chunk's decoration stream.
+
+use crate::rng::LegacyRandom;
+use crate::stronghold::calculate_large_feature_seed;
+
+const SEA_LEVEL: i32 = 63;
+const MIN_Y: i32 = -64;
+const START_Y: i32 = 64;
+const MAX_DEPTH: i32 = 50;
+const MAX_DISTANCE: i32 = 112;
+const LOWEST_Y_POSITION: i32 = 10;
+
+/// Draws consumed by `PortalRoom.postProcess` before its eye loop.
+const PORTAL_ROOM_PRE_EYE_DRAWS: u32 = 760;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    North,
+    East,
+    South,
+    West,
+}
+
+impl Direction {
+    // Direction.Plane.HORIZONTAL order
+    const HORIZONTAL: [Direction; 4] = [
+        Direction::North,
+        Direction::East,
+        Direction::South,
+        Direction::West,
+    ];
+
+    /// `Direction.get2DDataValue`, the `O` field in saved piece data.
+    pub fn data_2d(self) -> u8 {
+        match self {
+            Direction::South => 0,
+            Direction::West => 1,
+            Direction::North => 2,
+            Direction::East => 3,
+        }
+    }
+
+    fn is_z_axis(self) -> bool {
+        matches!(self, Direction::North | Direction::South)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundingBox {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub max_z: i32,
+}
+
+impl BoundingBox {
+    /// `BoundingBox.orientBox`.
+    #[allow(clippy::too_many_arguments)]
+    fn orient(
+        x: i32,
+        y: i32,
+        z: i32,
+        xo: i32,
+        yo: i32,
+        zo: i32,
+        w: i32,
+        h: i32,
+        d: i32,
+        dir: Direction,
+    ) -> Self {
+        let (min_x, min_z, max_x, max_z) = match dir {
+            Direction::South => (x + xo, z + zo, x + w - 1 + xo, z + d - 1 + zo),
+            Direction::North => (x + xo, z - d + 1 + zo, x + w - 1 + xo, z + zo),
+            Direction::West => (x - d + 1 + zo, z + xo, x + zo, z + w - 1 + xo),
+            Direction::East => (x + zo, z + xo, x + d - 1 + zo, z + w - 1 + xo),
+        };
+        Self {
+            min_x,
+            min_y: y + yo,
+            min_z,
+            max_x,
+            max_y: y + h - 1 + yo,
+            max_z,
+        }
+    }
+
+    #[inline]
+    pub fn intersects(&self, o: &Self) -> bool {
+        self.max_x >= o.min_x
+            && self.min_x <= o.max_x
+            && self.max_z >= o.min_z
+            && self.min_z <= o.max_z
+            && self.max_y >= o.min_y
+            && self.min_y <= o.max_y
+    }
+
+    pub fn x_span(&self) -> i32 {
+        self.max_x - self.min_x + 1
+    }
+
+    pub fn y_span(&self) -> i32 {
+        self.max_y - self.min_y + 1
+    }
+
+    pub fn z_span(&self) -> i32 {
+        self.max_z - self.min_z + 1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmallDoor {
+    Opening,
+    WoodDoor,
+    Grates,
+    IronDoor,
+}
+
+impl SmallDoor {
+    pub fn name(self) -> &'static str {
+        match self {
+            SmallDoor::Opening => "OPENING",
+            SmallDoor::WoodDoor => "WOOD_DOOR",
+            SmallDoor::Grates => "GRATES",
+            SmallDoor::IronDoor => "IRON_DOOR",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PieceKind {
+    Start,
+    Straight {
+        left: bool,
+        right: bool,
+    },
+    PrisonHall,
+    LeftTurn,
+    RightTurn,
+    RoomCrossing {
+        room_type: u8,
+    },
+    StraightStairsDown,
+    StairsDown,
+    FiveCrossing {
+        left_low: bool,
+        left_high: bool,
+        right_low: bool,
+        right_high: bool,
+    },
+    ChestCorridor,
+    FillerCorridor {
+        steps: i32,
+    },
+    Library {
+        tall: bool,
+    },
+    PortalRoom,
+}
+
+impl PieceKind {
+    /// Structure piece id as written to saved data.
+    pub fn id(self) -> &'static str {
+        match self {
+            PieceKind::Start => "minecraft:shstart",
+            PieceKind::Straight { .. } => "minecraft:shs",
+            PieceKind::PrisonHall => "minecraft:shph",
+            PieceKind::LeftTurn => "minecraft:shlt",
+            PieceKind::RightTurn => "minecraft:shrt",
+            PieceKind::RoomCrossing { .. } => "minecraft:shrc",
+            PieceKind::StraightStairsDown => "minecraft:shssd",
+            PieceKind::StairsDown => "minecraft:shsd",
+            PieceKind::FiveCrossing { .. } => "minecraft:sh5c",
+            PieceKind::ChestCorridor => "minecraft:shcc",
+            PieceKind::FillerCorridor { .. } => "minecraft:shfc",
+            PieceKind::Library { .. } => "minecraft:shli",
+            PieceKind::PortalRoom => "minecraft:shpr",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    pub kind: PieceKind,
+    pub bb: BoundingBox,
+    pub orientation: Direction,
+    pub gen_depth: i32,
+    pub entry_door: SmallDoor,
+}
+
+impl Piece {
+    /// `StructurePiece.getWorldX/getWorldZ` for a piece-local (x, z).
+    #[inline]
+    pub fn world_xz(&self, x: i32, z: i32) -> (i32, i32) {
+        let b = &self.bb;
+        match self.orientation {
+            Direction::North => (b.min_x + x, b.max_z - z),
+            Direction::South => (b.min_x + x, b.min_z + z),
+            Direction::West => (b.max_x - z, b.min_z + x),
+            Direction::East => (b.min_x + z, b.min_z + x),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Stronghold {
+    pub pieces: Vec<Piece>,
+    pub portal_room: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Straight,
+    PrisonHall,
+    LeftTurn,
+    RightTurn,
+    RoomCrossing,
+    StraightStairsDown,
+    StairsDown,
+    FiveCrossing,
+    ChestCorridor,
+    Library,
+    PortalRoom,
+}
+
+// StrongholdPieces.java: STRONGHOLD_PIECE_WEIGHTS (class, weight, maxPlaceCount)
+const WEIGHTS: [(Class, i32, i32); 11] = [
+    (Class::Straight, 40, 0),
+    (Class::PrisonHall, 5, 5),
+    (Class::LeftTurn, 20, 0),
+    (Class::RightTurn, 20, 0),
+    (Class::RoomCrossing, 10, 6),
+    (Class::StraightStairsDown, 5, 5),
+    (Class::StairsDown, 5, 5),
+    (Class::FiveCrossing, 5, 4),
+    (Class::ChestCorridor, 5, 4),
+    (Class::Library, 10, 2),
+    (Class::PortalRoom, 20, 1),
+];
+
+struct Generator {
+    rng: LegacyRandom,
+    pieces: Vec<Piece>,
+    pending: Vec<usize>,
+    place_count: [i32; 11],
+    current: Vec<usize>,
+    previous: Option<usize>,
+    imposed_five_crossing: bool,
+    start_min_x: i32,
+    start_min_z: i32,
+    portal_room: Option<usize>,
+}
+
+impl Generator {
+    fn new() -> Self {
+        Self {
+            rng: LegacyRandom::new(0),
+            pieces: Vec::with_capacity(160),
+            pending: Vec::with_capacity(32),
+            place_count: [0; 11],
+            current: Vec::with_capacity(11),
+            previous: None,
+            imposed_five_crossing: false,
+            start_min_x: 0,
+            start_min_z: 0,
+            portal_room: None,
+        }
+    }
+
+    fn reset(&mut self, seed: i64) {
+        self.rng.set_seed(seed);
+        self.pieces.clear();
+        self.pending.clear();
+        self.place_count = [0; 11];
+        self.current.clear();
+        self.current.extend(0..WEIGHTS.len());
+        self.previous = None;
+        self.imposed_five_crossing = false;
+        self.portal_room = None;
+    }
+
+    fn find_collision(&self, bb: &BoundingBox) -> Option<usize> {
+        self.pieces.iter().position(|p| p.bb.intersects(bb))
+    }
+
+    fn random_small_door(&mut self) -> SmallDoor {
+        // StrongholdPiece.randomSmallDoor
+        match self.rng.next_int_bounded(5) {
+            2 => SmallDoor::WoodDoor,
+            3 => SmallDoor::Grates,
+            4 => SmallDoor::IronDoor,
+            _ => SmallDoor::Opening,
+        }
+    }
+
+    fn do_place(&self, index: usize, depth: i32) -> bool {
+        let (class, _, max) = WEIGHTS[index];
+        let base = max == 0 || self.place_count[index] < max;
+        base && match class {
+            Class::Library => depth > 4,
+            Class::PortalRoom => depth > 5,
+            _ => true,
+        }
+    }
+
+    fn is_valid(&self, index: usize) -> bool {
+        let max = WEIGHTS[index].2;
+        max == 0 || self.place_count[index] < max
+    }
+
+    // StrongholdPieces.java: findAndCreatePieceFactory and each piece's createPiece
+    fn create(
+        &mut self,
+        class: Class,
+        x: i32,
+        y: i32,
+        z: i32,
+        dir: Direction,
+        depth: i32,
+    ) -> Option<Piece> {
+        let (xo, yo, zo, w, h, d) = match class {
+            Class::Straight | Class::ChestCorridor => (-1, -1, 0, 5, 5, 7),
+            Class::PrisonHall => (-1, -1, 0, 9, 5, 11),
+            Class::LeftTurn | Class::RightTurn => (-1, -1, 0, 5, 5, 5),
+            Class::RoomCrossing => (-4, -1, 0, 11, 7, 11),
+            Class::StraightStairsDown => (-1, -7, 0, 5, 11, 8),
+            Class::StairsDown => (-1, -7, 0, 5, 11, 5),
+            Class::FiveCrossing => (-4, -3, 0, 10, 9, 11),
+            Class::Library => (-4, -1, 0, 14, 11, 15),
+            Class::PortalRoom => (-4, -1, 0, 11, 8, 16),
+        };
+
+        let mut bb = BoundingBox::orient(x, y, z, xo, yo, zo, w, h, d, dir);
+        let mut ok = self.is_ok_box(&bb);
+        if class == Class::Library && !ok {
+            bb = BoundingBox::orient(x, y, z, xo, yo, zo, w, 6, d, dir);
+            ok = self.is_ok_box(&bb);
+        }
+        if !ok {
+            return None;
+        }
+
+        let (kind, entry_door) = match class {
+            Class::PortalRoom => (PieceKind::PortalRoom, SmallDoor::Opening),
+            _ => {
+                let entry_door = self.random_small_door();
+                let kind = match class {
+                    Class::Straight => PieceKind::Straight {
+                        left: self.rng.next_int_bounded(2) == 0,
+                        right: self.rng.next_int_bounded(2) == 0,
+                    },
+                    Class::PrisonHall => PieceKind::PrisonHall,
+                    Class::LeftTurn => PieceKind::LeftTurn,
+                    Class::RightTurn => PieceKind::RightTurn,
+                    Class::RoomCrossing => PieceKind::RoomCrossing {
+                        room_type: self.rng.next_int_bounded(5) as u8,
+                    },
+                    Class::StraightStairsDown => PieceKind::StraightStairsDown,
+                    Class::StairsDown => PieceKind::StairsDown,
+                    Class::FiveCrossing => PieceKind::FiveCrossing {
+                        left_low: self.rng.next_boolean(),
+                        left_high: self.rng.next_boolean(),
+                        right_low: self.rng.next_boolean(),
+                        right_high: self.rng.next_int_bounded(3) > 0,
+                    },
+                    Class::ChestCorridor => PieceKind::ChestCorridor,
+                    Class::Library => PieceKind::Library {
+                        tall: bb.y_span() > 6,
+                    },
+                    Class::PortalRoom => unreachable!(),
+                };
+                (kind, entry_door)
+            }
+        };
+
+        Some(Piece {
+            kind,
+            bb,
+            orientation: dir,
+            gen_depth: depth,
+            entry_door,
+        })
+    }
+
+    fn is_ok_box(&self, bb: &BoundingBox) -> bool {
+        bb.min_y > LOWEST_Y_POSITION && self.find_collision(bb).is_none()
+    }
+
+    // StrongholdPieces.java: FillerCorridor.findPieceBox
+    fn find_filler_box(&self, x: i32, y: i32, z: i32, dir: Direction) -> Option<BoundingBox> {
+        let bb = BoundingBox::orient(x, y, z, -1, -1, 0, 5, 5, 4, dir);
+        let other = self.pieces[self.find_collision(&bb)?].bb;
+        if other.min_y == bb.min_y {
+            for m in [2, 1] {
+                let probe = BoundingBox::orient(x, y, z, -1, -1, 0, 5, 5, m, dir);
+                if !other.intersects(&probe) {
+                    return Some(BoundingBox::orient(x, y, z, -1, -1, 0, 5, 5, m + 1, dir));
+                }
+            }
+        }
+        None
+    }
+
+    // StrongholdPieces.java: generatePieceFromSmallDoor
+    fn generate_piece_from_small_door(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        dir: Direction,
+        depth: i32,
+    ) -> Option<Piece> {
+        // updatePieceWeight
+        let mut any_pending = false;
+        let mut total_weight = 0;
+        for &i in &self.current {
+            let (_, weight, max) = WEIGHTS[i];
+            if max > 0 && self.place_count[i] < max {
+                any_pending = true;
+            }
+            total_weight += weight;
+        }
+        if !any_pending {
+            return None;
+        }
+
+        if self.imposed_five_crossing {
+            self.imposed_five_crossing = false;
+            if let Some(piece) = self.create(Class::FiveCrossing, x, y, z, dir, depth) {
+                return Some(piece);
+            }
+        }
+
+        for _ in 0..5 {
+            let mut n = self.rng.next_int_bounded(total_weight);
+            for pos in 0..self.current.len() {
+                let index = self.current[pos];
+                n -= WEIGHTS[index].1;
+                if n < 0 {
+                    if !self.do_place(index, depth) || self.previous == Some(index) {
+                        break;
+                    }
+                    if let Some(piece) = self.create(WEIGHTS[index].0, x, y, z, dir, depth) {
+                        self.place_count[index] += 1;
+                        self.previous = Some(index);
+                        if !self.is_valid(index) {
+                            self.current.remove(pos);
+                        }
+                        return Some(piece);
+                    }
+                }
+            }
+        }
+
+        let bb = self.find_filler_box(x, y, z, dir)?;
+        (bb.min_y > 1).then(|| Piece {
+            kind: PieceKind::FillerCorridor {
+                steps: if dir.is_z_axis() {
+                    bb.z_span()
+                } else {
+                    bb.x_span()
+                },
+            },
+            bb,
+            orientation: dir,
+            gen_depth: depth,
+            entry_door: SmallDoor::Opening,
+        })
+    }
+
+    // StrongholdPieces.java: generateAndAddPiece
+    fn generate_and_add_piece(&mut self, x: i32, y: i32, z: i32, dir: Direction, depth: i32) {
+        if depth > MAX_DEPTH
+            || (x - self.start_min_x).abs() > MAX_DISTANCE
+            || (z - self.start_min_z).abs() > MAX_DISTANCE
+        {
+            return;
+        }
+        if let Some(piece) = self.generate_piece_from_small_door(x, y, z, dir, depth + 1) {
+            self.pending.push(self.pieces.len());
+            self.pieces.push(piece);
+        }
+    }
+
+    // StrongholdPiece.generateSmallDoorChildForward
+    fn child_forward(&mut self, p: &Piece, i: i32, j: i32) {
+        let b = &p.bb;
+        let (x, z) = match p.orientation {
+            Direction::North => (b.min_x + i, b.min_z - 1),
+            Direction::South => (b.min_x + i, b.max_z + 1),
+            Direction::West => (b.min_x - 1, b.min_z + i),
+            Direction::East => (b.max_x + 1, b.min_z + i),
+        };
+        self.generate_and_add_piece(x, b.min_y + j, z, p.orientation, p.gen_depth);
+    }
+
+    // StrongholdPiece.generateSmallDoorChildLeft
+    fn child_left(&mut self, p: &Piece, i: i32, j: i32) {
+        let b = &p.bb;
+        let (x, z, dir) = match p.orientation {
+            Direction::North | Direction::South => (b.min_x - 1, b.min_z + j, Direction::West),
+            Direction::West | Direction::East => (b.min_x + j, b.min_z - 1, Direction::North),
+        };
+        self.generate_and_add_piece(x, b.min_y + i, z, dir, p.gen_depth);
+    }
+
+    // StrongholdPiece.generateSmallDoorChildRight
+    fn child_right(&mut self, p: &Piece, i: i32, j: i32) {
+        let b = &p.bb;
+        let (x, z, dir) = match p.orientation {
+            Direction::North | Direction::South => (b.max_x + 1, b.min_z + j, Direction::East),
+            Direction::West | Direction::East => (b.min_x + j, b.max_z + 1, Direction::South),
+        };
+        self.generate_and_add_piece(x, b.min_y + i, z, dir, p.gen_depth);
+    }
+
+    // StrongholdPieces.java: addChildren of each piece
+    fn add_children(&mut self, index: usize) {
+        let p = self.pieces[index];
+        match p.kind {
+            PieceKind::Start => {
+                self.imposed_five_crossing = true;
+                self.child_forward(&p, 1, 1);
+            }
+            PieceKind::StairsDown
+            | PieceKind::PrisonHall
+            | PieceKind::ChestCorridor
+            | PieceKind::StraightStairsDown => self.child_forward(&p, 1, 1),
+            PieceKind::Straight { left, right } => {
+                self.child_forward(&p, 1, 1);
+                if left {
+                    self.child_left(&p, 1, 2);
+                }
+                if right {
+                    self.child_right(&p, 1, 2);
+                }
+            }
+            PieceKind::LeftTurn => {
+                if matches!(p.orientation, Direction::North | Direction::East) {
+                    self.child_left(&p, 1, 1);
+                } else {
+                    self.child_right(&p, 1, 1);
+                }
+            }
+            PieceKind::RightTurn => {
+                if matches!(p.orientation, Direction::North | Direction::East) {
+                    self.child_right(&p, 1, 1);
+                } else {
+                    self.child_left(&p, 1, 1);
+                }
+            }
+            PieceKind::RoomCrossing { .. } => {
+                self.child_forward(&p, 4, 1);
+                self.child_left(&p, 1, 4);
+                self.child_right(&p, 1, 4);
+            }
+            PieceKind::FiveCrossing {
+                left_low,
+                left_high,
+                right_low,
+                right_high,
+            } => {
+                let (mut i, mut j) = (3, 5);
+                if matches!(p.orientation, Direction::West | Direction::North) {
+                    i = 8 - i;
+                    j = 8 - j;
+                }
+                self.child_forward(&p, 5, 1);
+                if left_low {
+                    self.child_left(&p, i, 1);
+                }
+                if left_high {
+                    self.child_left(&p, j, 7);
+                }
+                if right_low {
+                    self.child_right(&p, i, 1);
+                }
+                if right_high {
+                    self.child_right(&p, j, 7);
+                }
+            }
+            PieceKind::PortalRoom => self.portal_room = Some(index),
+            PieceKind::FillerCorridor { .. } | PieceKind::Library { .. } => {}
+        }
+    }
+
+    // StrongholdStructure.java: generatePieces loop body
+    fn attempt(&mut self, seed: i64, chunk_x: i32, chunk_z: i32) -> bool {
+        self.reset(seed);
+
+        // StartPiece: random direction, then StairsDown(source) with fixed y
+        let dir = Direction::HORIZONTAL[self.rng.next_int_bounded(4) as usize];
+        let x = chunk_x * 16 + 2;
+        let z = chunk_z * 16 + 2;
+        let start = Piece {
+            kind: PieceKind::Start,
+            bb: BoundingBox {
+                min_x: x,
+                min_y: START_Y,
+                min_z: z,
+                max_x: x + 4,
+                max_y: START_Y + 10,
+                max_z: z + 4,
+            },
+            orientation: dir,
+            gen_depth: 0,
+            entry_door: SmallDoor::Opening,
+        };
+        self.start_min_x = x;
+        self.start_min_z = z;
+        self.pieces.push(start);
+        self.add_children(0);
+
+        while !self.pending.is_empty() {
+            let j = self.rng.next_int_bounded(self.pending.len() as i32) as usize;
+            let index = self.pending.remove(j);
+            self.add_children(index);
+        }
+
+        self.move_below_sea_level();
+        self.portal_room.is_some()
+    }
+
+    // StructurePiecesBuilder.moveBelowSeaLevel(seaLevel, minY, random, 10)
+    fn move_below_sea_level(&mut self) {
+        let min_y = self.pieces.iter().map(|p| p.bb.min_y).min().unwrap_or(0);
+        let max_y = self.pieces.iter().map(|p| p.bb.max_y).max().unwrap_or(0);
+        let limit = SEA_LEVEL - LOWEST_Y_POSITION;
+        let mut m = (max_y - min_y + 1) + MIN_Y + 1;
+        if m < limit {
+            m += self.rng.next_int_bounded(limit - m);
+        }
+        let shift = m - max_y;
+        for p in &mut self.pieces {
+            p.bb.min_y += shift;
+            p.bb.max_y += shift;
+        }
+    }
+}
+
+/// Generates the stronghold whose start chunk is `(chunk_x, chunk_z)`.
+///
+/// `chunk_x`/`chunk_z` are the biome-adjusted start chunk. Retries with `world_seed + i` until a
+/// portal room is placed, exactly like the game.
+pub fn generate_stronghold(world_seed: i64, chunk_x: i32, chunk_z: i32) -> Stronghold {
+    let mut generator = Generator::new();
+    let mut attempt = 0i64;
+    loop {
+        let seed = calculate_large_feature_seed(world_seed.wrapping_add(attempt), chunk_x, chunk_z);
+        attempt += 1;
+        if generator.attempt(seed, chunk_x, chunk_z) {
+            let portal_room = generator.portal_room.expect("portal room checked above");
+            return Stronghold {
+                pieces: generator.pieces,
+                portal_room,
+            };
+        }
+    }
+}
+
+/// Local (x, y, z) of the 12 portal frames, indexed by eye roll order.
+///
+/// StrongholdPieces.java: PortalRoom.postProcess placeBlock calls after the eye loop.
+const PORTAL_FRAME_LOCAL: [(i32, i32, i32); 12] = [
+    (4, 3, 8),
+    (5, 3, 8),
+    (6, 3, 8),
+    (4, 3, 12),
+    (5, 3, 12),
+    (6, 3, 12),
+    (3, 3, 9),
+    (3, 3, 10),
+    (3, 3, 11),
+    (7, 3, 9),
+    (7, 3, 10),
+    (7, 3, 11),
+];
+
+/// World positions of the portal frames, indexed by eye roll order.
+pub fn portal_frame_positions(portal_room: &Piece) -> [(i32, i32, i32); 12] {
+    PORTAL_FRAME_LOCAL.map(|(x, y, z)| {
+        let (wx, wz) = portal_room.world_xz(x, z);
+        (wx, portal_room.bb.min_y + y, wz)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkEyeReq {
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    /// Draws consumed in this chunk's stream before the portal room's first eye roll.
+    pub draw_offset: u32,
+    /// Bit `l` is set when eye roll `l` belongs to a frame inside this chunk.
+    pub eye_mask: u16,
+}
+
+/// Blocks of the world box `b` inside the chunk's 16x16 column.
+fn blocks_in_chunk(b: &BoundingBox, cx: i32, cz: i32) -> u32 {
+    let dx = b.max_x.min(cx * 16 + 15) - b.min_x.max(cx * 16) + 1;
+    let dz = b.max_z.min(cz * 16 + 15) - b.min_z.max(cz * 16) + 1;
+    if dx <= 0 || dz <= 0 || b.max_y < b.min_y {
+        return 0;
+    }
+    (dx * dz * (b.max_y - b.min_y + 1)) as u32
+}
+
+/// Surface blocks of `b` inside the chunk column (blocks drawn by a `skipAir = true` selector box,
+/// assuming every surface block in the chunk is solid terrain).
+fn shell_in_chunk(b: &BoundingBox, cx: i32, cz: i32) -> u32 {
+    let inner = BoundingBox {
+        min_x: b.min_x + 1,
+        min_y: b.min_y + 1,
+        min_z: b.min_z + 1,
+        max_x: b.max_x - 1,
+        max_y: b.max_y - 1,
+        max_z: b.max_z - 1,
+    };
+    blocks_in_chunk(b, cx, cz) - blocks_in_chunk(&inner, cx, cz)
+}
+
+fn in_chunk(piece: &Piece, x: i32, z: i32, cx: i32, cz: i32) -> bool {
+    let (wx, wz) = piece.world_xz(x, z);
+    wx >> 4 == cx && wz >> 4 == cz
+}
+
+/// Xoroshiro draws consumed by `piece.postProcess` while decorating chunk `(cx, cz)`.
+///
+/// Assumes the piece intersects the chunk. Selector boxes with `skipAir = true` only draw for
+/// non-air surface blocks inside the chunk (outside blocks read as air); that is geometry-only
+/// when the surface is solid terrain, and is an upper bound when caves cut the shell.
+fn post_process_draws(piece: &Piece, cx: i32, cz: i32) -> u32 {
+    // StrongholdPieces.java: each postProcess; the outer generateBox always spans the whole piece
+    let shell = shell_in_chunk(&piece.bb, cx, cz);
+    // createChest draws one nextLong, which is two Xoroshiro draws, only inside the chunk
+    let chest = |x, z| -> u32 { if in_chunk(piece, x, z, cx, cz) { 2 } else { 0 } };
+    match piece.kind {
+        PieceKind::Start
+        | PieceKind::StairsDown
+        | PieceKind::StraightStairsDown
+        | PieceKind::LeftTurn
+        | PieceKind::RightTurn => shell,
+        PieceKind::FillerCorridor { .. } => 0,
+        PieceKind::Straight { .. } => shell + 4,
+        PieceKind::PrisonHall => shell + 12,
+        PieceKind::FiveCrossing { .. } => shell + 109,
+        PieceKind::RoomCrossing { room_type } => {
+            shell + if room_type == 2 { chest(3, 8) } else { 0 }
+        }
+        PieceKind::ChestCorridor => shell + chest(3, 3),
+        PieceKind::Library { tall } => {
+            // generateMaybeBox over (2,1,1)-(11,4,13) rolls nextFloat for every block
+            let mut draws = shell + 10 * 4 * 13 + chest(3, 5);
+            if tall {
+                draws += chest(12, 1);
+            }
+            draws
+        }
+        PieceKind::PortalRoom => PORTAL_ROOM_PRE_EYE_DRAWS,
+    }
+}
+
+/// Eye roll requirements for every chunk the portal room intersects.
+///
+/// `eye_mask` is zero for chunks that hold none of the 12 frames.
+pub fn portal_eye_requirements(stronghold: &Stronghold) -> Vec<ChunkEyeReq> {
+    let room = &stronghold.pieces[stronghold.portal_room];
+    let frames = portal_frame_positions(room);
+    let earlier = &stronghold.pieces[..stronghold.portal_room];
+
+    let mut reqs = Vec::new();
+    for cx in (room.bb.min_x >> 4)..=(room.bb.max_x >> 4) {
+        for cz in (room.bb.min_z >> 4)..=(room.bb.max_z >> 4) {
+            let column = BoundingBox {
+                min_x: cx * 16,
+                min_y: i32::MIN,
+                min_z: cz * 16,
+                max_x: cx * 16 + 15,
+                max_y: i32::MAX,
+                max_z: cz * 16 + 15,
+            };
+            let draw_offset = earlier
+                .iter()
+                .filter(|p| p.bb.intersects(&column))
+                .map(|p| post_process_draws(p, cx, cz))
+                .sum::<u32>()
+                + PORTAL_ROOM_PRE_EYE_DRAWS;
+            let eye_mask = frames
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(x, _, z))| x >> 4 == cx && z >> 4 == cz)
+                .fold(0u16, |mask, (l, _)| mask | (1 << l));
+            reqs.push(ChunkEyeReq {
+                chunk_x: cx,
+                chunk_z: cz,
+                draw_offset,
+                eye_mask,
+            });
+        }
+    }
+    reqs
+}
