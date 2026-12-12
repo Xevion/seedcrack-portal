@@ -5,9 +5,9 @@
 
 use super::FLOAT_MULTIPLIER;
 
-const LCG_MULTIPLIER: u64 = 25214903917;
-const LCG_INCREMENT: u64 = 11;
-const LCG_MODULUS_MASK: u64 = 0xFFFF_FFFF_FFFF; // 2^48 - 1
+pub(crate) const LCG_MULTIPLIER: u64 = 25214903917;
+pub(crate) const LCG_INCREMENT: u64 = 11;
+pub(crate) const LCG_MODULUS_MASK: u64 = 0xFFFF_FFFF_FFFF; // 2^48 - 1
 
 /// Minecraft's `LegacyRandomSource`, a 48-bit Java LCG.
 #[derive(Debug, Clone)]

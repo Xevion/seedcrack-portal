@@ -3,6 +3,8 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+use seedcrack::biome::MAX_PICK;
+
 use crate::parse::parse_count;
 
 /// Minecraft End portal seed cracker
@@ -52,7 +54,13 @@ pub enum Command {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=12))]
         eyes: Option<u32>,
 
-        /// Keep candidates whose stronghold the game moves off its ring position
+        /// Scan a stronghold only when its biome search would keep one of the first N+1 quarts of
+        /// an all-preferred square; lower values scan fewer strongholds, whose predicted start
+        /// chunk is real more often [default: 200, or the checkpoint's on --resume]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_PICK)))]
+        max_pick: Option<u32>,
+
+        /// Keep candidates whose stronghold the game does not start at the chunk scanned
         #[arg(long)]
         skip_biome_check: bool,
     },

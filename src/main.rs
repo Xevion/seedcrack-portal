@@ -22,6 +22,7 @@ fn main() -> ExitCode {
             resume,
             cpu,
             eyes,
+            max_pick,
             skip_biome_check,
         } => run_scan(&ScanOptions {
             start,
@@ -32,6 +33,7 @@ fn main() -> ExitCode {
             resume,
             force_cpu: cpu,
             eyes,
+            max_pick,
             check_biome: !skip_biome_check,
         }),
     };

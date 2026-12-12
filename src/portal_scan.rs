@@ -1,11 +1,13 @@
 //! Search for world seeds whose strongholds have a 12-eye portal.
 //!
-//! For each low-48-bit seed, every stronghold's layout is generated once at its ring position
-//! and checked against all 65,536 values of the upper 16 bits. This assumes the ring position
-//! is not moved by the biome search, so candidates still need confirming against the real game.
+//! For each low-48-bit seed, a stronghold's layout is generated once at the start chunk its
+//! biome search is predicted to pick, and checked against all 65,536 values of the upper 16
+//! bits. The prediction holds for about a third of the strongholds scanned, so candidates still
+//! need confirming against the real biome search.
 
+use crate::biome::{pick_within, predicted_start};
 use crate::eye_scan::PortalCheck;
-use crate::stronghold::generate_stronghold_positions;
+use crate::stronghold::{ChunkPos, generate_ring_strongholds};
 use crate::stronghold_gen::{
     generate_stronghold, generate_stronghold_prefix, portal_eye_requirements,
     portal_frame_positions,
@@ -24,19 +26,32 @@ pub struct Candidate {
 
 pub const LOW_BITS: u32 = 48;
 
-/// Candidates for every world seed whose low 48 bits are `low48`.
-pub fn scan_low48(low48: u64) -> Vec<Candidate> {
-    scan_low48_eyes(low48, 12)
+/// The strongholds of `low48` whose pick is at most `max_pick`, each with its predicted start
+/// chunk.
+///
+/// A smaller pick needs fewer preferred quarts for the prediction to be real, so `max_pick`
+/// trades how many strongholds are scanned against how often a scanned one is real.
+pub fn scan_targets(low48: u64, max_pick: u32) -> impl Iterator<Item = (usize, ChunkPos)> {
+    generate_ring_strongholds(low48 as i64)
+        .into_iter()
+        .enumerate()
+        .filter_map(move |(index, stronghold)| {
+            let pick = pick_within(stronghold.search_seed, max_pick)?;
+            Some((index, predicted_start(stronghold.ring, pick)))
+        })
 }
 
-/// Like [`scan_low48`], but only the first `eyes` frames (in eye roll order) must have eyes.
+/// Candidates among the world seeds whose low 48 bits are `low48`, and the layouts scanned.
 ///
-/// Fewer required eyes makes hits common, which is how the pipeline is validated against the game.
-pub fn scan_low48_eyes(low48: u64, eyes: u32) -> Vec<Candidate> {
+/// Only the first `eyes` frames (in eye roll order) must have eyes. Fewer required eyes makes
+/// hits common, which is how the pipeline is validated against the game.
+pub fn scan_low48_eyes(low48: u64, eyes: u32, max_pick: u32) -> (Vec<Candidate>, u64) {
     let required = ((1u32 << eyes) - 1) as u16;
     let seed = low48 as i64;
     let mut found = Vec::new();
-    for (index, pos) in generate_stronghold_positions(seed).into_iter().enumerate() {
+    let mut layouts = 0;
+    for (index, pos) in scan_targets(low48, max_pick) {
+        layouts += 1;
         let stronghold = generate_stronghold_prefix(seed, pos.x, pos.z);
         let mut reqs = portal_eye_requirements(&stronghold);
         for req in &mut reqs {
@@ -58,23 +73,25 @@ pub fn scan_low48_eyes(low48: u64, eyes: u32) -> Vec<Candidate> {
             frames: frames.clone(),
         }));
     }
-    found
+    (found, layouts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::biome::MAX_PICK;
     use crate::stronghold_gen::generate_stronghold as generate;
     use assert2::assert;
 
     const KNOWN_SEED: i64 = -4009611042014201934;
 
-    // The known seed's stronghold is biome-shifted off its ring position, so the ring-based
-    // scan cannot reach it; feeding the real start chunk exercises the same layout + scan path.
+    // The known seed's portal is in stronghold 0, which the game starts at chunk (103, 72)
     #[test]
-    fn layout_and_scan_recover_known_seed_from_real_start_chunk() {
+    fn predicted_start_and_scan_recover_the_known_seed() {
         let low48 = KNOWN_SEED as u64 & ((1 << LOW_BITS) - 1);
-        let stronghold = generate(low48 as i64, 103, 72);
+        let (index, start) = scan_targets(low48, MAX_PICK).next().unwrap();
+        assert!((index, start) == (0, ChunkPos::new(103, 72)));
+        let stronghold = generate(low48 as i64, start.x, start.z);
         let check = PortalCheck::new(&portal_eye_requirements(&stronghold));
         assert!(check.scan_high_bits(low48) == vec![KNOWN_SEED]);
     }

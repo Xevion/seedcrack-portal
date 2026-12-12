@@ -11,6 +11,28 @@ use crate::stronghold::{ChunkPos, java_round};
 
 /// `BiomeSource.findBiomeHorizontal`'s radius in blocks.
 const SEARCH_RADIUS_BLOCKS: i32 = 112;
+/// Quarts along one side of the square the search scans.
+const SEARCH_SIDE: i32 = 2 * (SEARCH_RADIUS_BLOCKS >> 2) + 1;
+/// Quarts the search scans around one ring position.
+pub const SEARCH_QUARTS: u32 = (SEARCH_SIDE * SEARCH_SIDE) as u32;
+
+/// The quart the search visits at `position` of its scan: rows of rising z, each in rising x.
+fn search_quart(ring: ChunkPos, position: u32) -> (i32, i32) {
+    let radius = SEARCH_RADIUS_BLOCKS >> 2;
+    let center_x = ((ring.x << 4) + 8) >> 2;
+    let center_z = ((ring.z << 4) + 8) >> 2;
+    let position = position as i32;
+    (
+        center_x - radius + position % SEARCH_SIDE,
+        center_z - radius + position / SEARCH_SIDE,
+    )
+}
+
+/// The start chunk when the search settles on the quart at `position` of its scan.
+pub(super) fn search_chunk(ring: ChunkPos, position: u32) -> ChunkPos {
+    let (quart_x, quart_z) = search_quart(ring, position);
+    ChunkPos::new((quart_x << 2) >> 4, (quart_z << 2) >> 4)
+}
 
 /// The overworld parameter list, its search tree and which entries the stronghold set prefers.
 #[derive(Debug)]
@@ -155,33 +177,37 @@ impl StrongholdFinder {
     pub fn placement(&mut self, index: usize) -> Placement {
         let RingEntry { ring, search_seed } = self.entries[index];
         let mut random = LegacyRandom::new(search_seed);
-        let radius = SEARCH_RADIUS_BLOCKS >> 2;
-        let center_x = ((ring.x << 4) + 8) >> 2;
-        let center_z = ((ring.z << 4) + 8) >> 2;
         let mut last = LastResult::default();
         let mut found = None;
         let mut matches = 0_u32;
-        for dz in -radius..=radius {
-            for dx in -radius..=radius {
-                let (quart_x, quart_z) = (center_x + dx, center_z + dz);
-                let target = self.sampler.sample(quart_x, 0, quart_z);
-                if !self.biomes.is_preferred(&target, &mut last) {
-                    continue;
-                }
-                if found.is_none() || random.next_int_bounded(matches as i32 + 1) == 0 {
-                    found = Some((quart_x, quart_z));
-                }
-                matches += 1;
+        for position in 0..SEARCH_QUARTS {
+            let (quart_x, quart_z) = search_quart(ring, position);
+            let target = self.sampler.sample(quart_x, 0, quart_z);
+            if !self.biomes.is_preferred(&target, &mut last) {
+                continue;
             }
+            if found.is_none() || random.next_int_bounded(matches as i32 + 1) == 0 {
+                found = Some(position);
+            }
+            matches += 1;
         }
-        let start = found.map_or(ring, |(quart_x, quart_z)| {
-            ChunkPos::new((quart_x << 2) >> 4, (quart_z << 2) >> 4)
-        });
         Placement {
             ring,
-            start,
+            start: found.map_or(ring, |position| search_chunk(ring, position)),
             preferred_quarts: matches,
         }
+    }
+
+    /// Whether the first `count` quarts the search visits around stronghold `index` are all
+    /// in a preferred biome.
+    pub fn leads_with_preferred(&mut self, index: usize, count: u32) -> bool {
+        let ring = self.entries[index].ring;
+        let mut last = LastResult::default();
+        (0..count).all(|position| {
+            let (quart_x, quart_z) = search_quart(ring, position);
+            let target = self.sampler.sample(quart_x, 0, quart_z);
+            self.biomes.is_preferred(&target, &mut last)
+        })
     }
 
     pub fn placements(&mut self) -> Vec<Placement> {
@@ -213,7 +239,7 @@ mod tests {
     use assert2::check;
 
     use super::*;
-    use crate::stronghold::generate_stronghold_positions;
+    use crate::stronghold::{RingStronghold, generate_ring_strongholds};
 
     const COUNTS: RingsPlacement = RingsPlacement {
         distance: 32,
@@ -221,9 +247,9 @@ mod tests {
         count: 128,
     };
 
-    /// The replayed ring stream lands on the ring positions the scan code computes independently.
+    /// The replayed ring stream gives the positions and search seeds the scan computes on its own.
     #[test]
-    fn ring_replay_matches_the_ring_positions() {
+    fn ring_replay_matches_the_scan_strongholds() {
         for seed in [
             0,
             1,
@@ -234,14 +260,14 @@ mod tests {
             i64::MAX,
             i64::MIN,
         ] {
-            let replayed: Vec<ChunkPos> = ring_entries(seed, COUNTS)
+            let replayed: Vec<RingStronghold> = ring_entries(seed, COUNTS)
                 .iter()
-                .map(|entry| entry.ring)
+                .map(|entry| RingStronghold {
+                    ring: entry.ring,
+                    search_seed: entry.search_seed,
+                })
                 .collect();
-            check!(
-                replayed == generate_stronghold_positions(seed),
-                "seed {seed}"
-            );
+            check!(replayed == generate_ring_strongholds(seed), "seed {seed}");
         }
     }
 }

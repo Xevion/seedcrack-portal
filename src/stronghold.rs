@@ -25,7 +25,24 @@ const STRONGHOLD_DISTANCE: i32 = 32; // Distance between rings (in chunks)
 const STRONGHOLD_SPREAD: i32 = 3; // Initial number of strongholds in first ring
 const STRONGHOLD_COUNT: i32 = 128; // Total strongholds
 
+/// A stronghold's ring position and the seed of the random its biome search draws from.
+///
+/// Both depend only on the low 48 bits of the world seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingStronghold {
+    pub ring: ChunkPos,
+    pub search_seed: i64,
+}
+
 /// Generate all stronghold positions for a given world seed.
+pub fn generate_stronghold_positions(world_seed: i64) -> Vec<ChunkPos> {
+    generate_ring_strongholds(world_seed)
+        .into_iter()
+        .map(|stronghold| stronghold.ring)
+        .collect()
+}
+
+/// Generate every stronghold's ring position and biome search seed for a given world seed.
 ///
 /// Based on `ConcentricRingsStructurePlacement::generateRingPositions` from MC 1.21.11
 ///
@@ -35,7 +52,7 @@ const STRONGHOLD_COUNT: i32 = 128; // Total strongholds
 /// - Ring 2: 10 strongholds at ~7,552-8,832 blocks
 /// - Continues up to 128 strongholds total
 #[inline]
-pub fn generate_stronghold_positions(world_seed: i64) -> Vec<ChunkPos> {
+pub fn generate_ring_strongholds(world_seed: i64) -> Vec<RingStronghold> {
     let mut positions = Vec::with_capacity(STRONGHOLD_COUNT as usize);
 
     // For strongholds, the concentricRingsSeed equals the world seed
@@ -59,10 +76,11 @@ pub fn generate_stronghold_positions(world_seed: i64) -> Vec<ChunkPos> {
         let chunk_x = java_round(angle.cos() * distance) as i32;
         let chunk_z = java_round(angle.sin() * distance) as i32;
 
-        positions.push(ChunkPos::new(chunk_x, chunk_z));
-
-        // ChunkGeneratorStructureState: randomSource.fork() draws a nextLong per stronghold
-        rng.next_long();
+        // ChunkGeneratorStructureState: randomSource.fork() seeds the search with one nextLong
+        positions.push(RingStronghold {
+            ring: ChunkPos::new(chunk_x, chunk_z),
+            search_seed: rng.next_long(),
+        });
 
         // Advance angle for next stronghold in ring
         angle += (std::f64::consts::PI * 2.0) / f64::from(strongholds_per_ring);
