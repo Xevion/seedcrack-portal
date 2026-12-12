@@ -271,7 +271,7 @@ impl GpuScanner {
         CudaContext::new(0).is_ok()
     }
 
-    /// Candidates for every layout in the batch (at most 65,536 hits per launch are kept).
+    /// Candidates for every layout in the batch; a launch whose hits overflow is rescanned in halves.
     pub fn scan(&self, batch: &JobBatch) -> Result<Vec<Candidate>, GpuError> {
         let mut out = Vec::new();
         for start in (0..batch.len()).step_by(MAX_JOBS_PER_LAUNCH) {
@@ -359,7 +359,14 @@ impl GpuScanner {
         let download = gpu_error::Device {
             doing: "downloading hits",
         };
-        let count = stream.clone_dtoh(&hit_count).context(download)?[0].min(MAX_HITS) as usize;
+        let count = stream.clone_dtoh(&hit_count).context(download)?[0];
+        if count > MAX_HITS {
+            // One layout hits at most 65,536 times, so halving always ends
+            let mid = start + (end - start) / 2;
+            self.scan_range(batch, start, mid, out)?;
+            return self.scan_range(batch, mid, end, out);
+        }
+        let count = count as usize;
         if count == 0 {
             return Ok(());
         }
@@ -392,18 +399,34 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    #[ignore] // needs a CUDA device
-    fn gpu_matches_cpu_on_relaxed_scan() {
+    fn assert_gpu_matches_cpu(eyes: u32) -> usize {
         let scanner = GpuScanner::new().expect("CUDA device");
         let mut batch = JobBatch::default();
         let mut cpu = Vec::new();
         for low48 in 0..6 {
-            batch.push_low48(low48, 5);
-            cpu.extend(scan_low48_eyes(low48, 5));
+            batch.push_low48(low48, eyes);
+            cpu.extend(scan_low48_eyes(low48, eyes));
         }
         let gpu = scanner.scan(&batch).unwrap();
-        assert!(!cpu.is_empty());
+        let hits = cpu.len();
+        assert!(hits > 0);
         assert_eq!(sorted(gpu), sorted(cpu));
+        hits
+    }
+
+    #[test]
+    #[ignore] // needs a CUDA device
+    fn gpu_matches_cpu_on_relaxed_scan() {
+        assert_gpu_matches_cpu(5);
+    }
+
+    #[test]
+    #[ignore] // needs a CUDA device
+    fn gpu_keeps_every_hit_when_a_launch_overflows() {
+        let hits = assert_gpu_matches_cpu(2);
+        assert!(
+            hits > MAX_HITS as usize,
+            "only {hits} hits; the launch never overflowed"
+        );
     }
 }
