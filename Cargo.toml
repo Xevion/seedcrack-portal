@@ -19,3 +19,9 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 [dev-dependencies]
 assert2 = "0.4.1"
 rand = "0.10.5"
+
+# Release build that keeps line tables for samply
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"

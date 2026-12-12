@@ -39,7 +39,6 @@ bench/
 
 # Rust
 target/
-Cargo.lock
 
 # Reference repositories (cloned for study, not committed)
 refs/
