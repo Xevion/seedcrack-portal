@@ -1,8 +1,4 @@
-//! Stronghold position calculation and seed derivation for Minecraft 1.21.11
-//!
-//! This module implements the exact logic from Minecraft's Java code for:
-//! - Concentric rings stronghold placement
-//! - Seed derivation: world_seed + chunk_pos -> portal_seed
+//! Stronghold ring positions and `setLargeFeatureSeed` for Minecraft 1.21.11.
 
 use crate::rng::LegacyRandom;
 

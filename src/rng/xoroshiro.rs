@@ -58,28 +58,6 @@ impl Xoroshiro128PlusPlus {
     pub fn next_float(&mut self) -> f32 {
         self.next_bits(24) as f32 * FLOAT_MULTIPLIER
     }
-
-    /// Check if portal has all 12 eyes filled
-    /// Replicates StrongholdPieces.java:820-822
-    #[inline]
-    pub fn check_portal_all_eyes(&mut self) -> bool {
-        for _ in 0..12 {
-            if self.next_float() <= 0.9 {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Get portal eye configuration as boolean array
-    #[inline]
-    pub fn check_portal_eyes(&mut self) -> [bool; 12] {
-        let mut eyes = [false; 12];
-        for eye in &mut eyes {
-            *eye = self.next_float() > 0.9;
-        }
-        eyes
-    }
 }
 
 /// Xoroshiro-backed `WorldgenRandom`, the random chunk decoration hands to structure pieces.
@@ -251,29 +229,6 @@ mod tests {
                 seed,
                 f3,
                 actual_f3
-            );
-        }
-    }
-
-    #[test]
-    fn test_xoroshiro_portal_eyes() {
-        let cases: &[(i64, &str)] = &[
-            (0, "000000010000"),
-            (1, "101000000000"),
-            (42, "000000000000"),
-            (12345, "000000000000"),
-            (-1, "010000000000"),
-            (281474976710655, "001010001001"),
-        ];
-
-        for &(seed, expected_pattern) in cases {
-            let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
-            let eyes = rng.check_portal_eyes();
-            let actual: String = eyes.iter().map(|&b| if b { '1' } else { '0' }).collect();
-            assert_eq!(
-                actual, expected_pattern,
-                "Portal eyes failed for seed {}: expected {}, got {}",
-                seed, expected_pattern, actual
             );
         }
     }

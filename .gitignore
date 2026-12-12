@@ -33,7 +33,6 @@ remappedSrc/
 
 # Test outputs
 tests/java/*.class
-tests/java/test_vectors.txt
 /*.json
 /*.txt
 bench/
